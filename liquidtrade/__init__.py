@@ -1,0 +1,1 @@
+"""LiquidTrade AI application package."""
