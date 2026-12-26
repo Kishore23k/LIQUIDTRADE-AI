@@ -3,6 +3,7 @@
 from pydantic import BaseModel, Field
 
 from liquidtrade.models import DocumentExtractionResult, DocumentRecord
+from liquidtrade.services.document_consistency import DocumentAuditResult
 
 
 class DocumentManifestInput(BaseModel):
@@ -23,6 +24,14 @@ class ProcessDocumentsInput(BaseModel):
 
 class ProcessDocumentsOutput(BaseModel):
     extractions: list[DocumentExtractionResult] = Field(default_factory=list)
+
+
+class AuditDocumentsInput(BaseModel):
+    documents: list[DocumentRecord] = Field(default_factory=list)
+
+
+class AuditDocumentsOutput(BaseModel):
+    audit: DocumentAuditResult
 
 
 def build_document_manifest(

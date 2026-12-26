@@ -16,4 +16,6 @@ class DocumentRecord(BaseModel):
     storage_path: str
     content_type: str
     size_bytes: int = Field(gt=0)
+    is_active: bool = True
+    replaces_document_id: str | None = None
     uploaded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

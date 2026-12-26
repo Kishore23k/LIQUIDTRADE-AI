@@ -74,7 +74,9 @@ coordinates. Deterministic keyword rules classify supported document types;
 label-based extraction validates typed fields and stores field-level evidence
 with source document, filename, page, and bounding box where available.
 Unknown, missing, conflicting, invalid, and image-only values are explicitly
-marked for review or OCR; no OCR engine or confidence score is fabricated.
+marked for review. Optional local Tesseract OCR can be enabled for scanned
+PDFs and images; OCR-derived values are marked as such and still require review.
+No confidence score is fabricated.
 SQLite stores extraction runs and evidence rows without changing uploaded
 originals.
 
@@ -88,7 +90,14 @@ can use. The core agent implementations do not import Telegram code.
 - Implemented: case creation/listing, metadata persistence, document upload,
   extension/content/size checks, unique stored filenames, case status changes,
   page-wise selectable-text PDF extraction, deterministic classification for
-  five document types, and label-based typed field extraction with evidence.
+  five document types, label-based typed field extraction with evidence, and
+  replacement-document version history. A replacement becomes active for new
+  checks while the original remains stored for audit history. Case review can
+  export the latest active-document and finding summary as PDF or CSV. Reviewers
+  can confirm, correct, or reject extracted evidence without changing originals.
+  The document auditor also raises a review warning when goods descriptions use
+  similar wording based on deterministic token overlap; it does not treat this
+  as an automatic match or an AI confidence score.
 - Messaging: channel-independent message/response contracts, Telegram private
   chat routing, case linking, PDF upload acknowledgements, and status responses.
   Telegram transport requires a user-provided token and has not been live-tested.
@@ -98,10 +107,13 @@ can use. The core agent implementations do not import Telegram code.
   coordination with dependency metadata for later parallel execution.
 - Intake can invoke document processing and report extraction findings.
   Extraction is deterministic and limited to explicit labels.
-- Explicit placeholders: Document Auditor, Shipment Guardian, and Underwriting
-  Agent return `not_implemented` results with warnings. OCR is an adapter
-  protocol only, with no configured OCR implementation.
-- Not included: LLM-based extraction, cross-document consistency checks,
+- Document Auditor checks the default export document pack (commercial invoice,
+  packing list, and bill of lading) for missing documents and exact normalized
+  values that conflict across documents. It reports source-linked evidence but
+  does not decide whether a discrepancy is acceptable. Shipment Guardian and
+  Underwriting Agent remain explicit `not_implemented` placeholders. OCR is an
+  adapter protocol only, with no configured OCR implementation.
+- Not included: LLM-based extraction, semantic or policy-based document checks,
   vessel/container tracking, insurance/pledge checks, parallel execution,
   lender policies, credit recommendations, approvals, or payments.
 - Timeout note: timeouts bound the orchestrator's wait. Python cannot forcibly

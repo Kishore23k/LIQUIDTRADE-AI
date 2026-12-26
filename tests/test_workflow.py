@@ -1,4 +1,5 @@
 import pytest
+from pathlib import Path
 
 from liquidtrade.agents import AgentExecutionContext, BaseAgent, DocumentAuditor
 from liquidtrade.database.db import Database
@@ -52,7 +53,7 @@ def test_case_workflow_returns_results_and_persists_execution_history(tmp_path) 
     ]
     assert [result.status for result in execution.agent_results] == [
         AgentStatus.COMPLETED,
-        AgentStatus.NOT_IMPLEMENTED,
+        AgentStatus.COMPLETED,
         AgentStatus.NOT_IMPLEMENTED,
         AgentStatus.NOT_IMPLEMENTED,
     ]
@@ -162,3 +163,36 @@ def test_upload_rejects_bad_type_size_and_unknown_case(tmp_path) -> None:
         workflow.register_document(case.case_id, "invoice.pdf", b"%PDF-" + b"x" * 10)
     with pytest.raises(ValueError, match="not found"):
         workflow.register_document("missing", "invoice.pdf", b"%PDF-")
+
+
+def test_replacement_document_becomes_active_and_preserves_history(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Exporter")
+    original = workflow.register_document(
+        case.case_id, "invoice.pdf", b"%PDF-1.7 original"
+    )
+
+    replacement = workflow.replace_document(
+        case.case_id,
+        original.document_id,
+        "corrected-invoice.pdf",
+        b"%PDF-1.7 corrected",
+    )
+
+    assert workflow.list_documents(case.case_id) == [replacement]
+    assert replacement.replaces_document_id == original.document_id
+    assert Path(replacement.storage_path).read_bytes() == b"%PDF-1.7 corrected"
+    original_from_database = workflow.database.get_document(original.document_id)
+    assert original_from_database is not None and not original_from_database.is_active
+    history = workflow.list_document_history(case.case_id)
+    assert {document.document_id for document in history} == {
+        original.document_id,
+        replacement.document_id,
+    }
+    with pytest.raises(ValueError, match="Only an active"):
+        workflow.replace_document(
+            case.case_id,
+            original.document_id,
+            "another-invoice.pdf",
+            b"%PDF-1.7 another",
+        )

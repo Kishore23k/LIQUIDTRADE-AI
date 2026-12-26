@@ -7,6 +7,7 @@ from liquidtrade.database.db import Database
 from liquidtrade.models import (
     ClassificationStatus,
     DocumentType,
+    ExtractionMethod,
     ExtractionStatus,
     PDFExtractionStatus,
     ShipmentCase,
@@ -190,6 +191,48 @@ def test_non_pdf_image_is_persisted_as_ocr_required_not_extracted(tmp_path) -> N
     assert workflow.database.get_latest_document_extraction(image.document_id) == result
 
 
+def test_configured_ocr_processes_an_image_and_marks_evidence_as_ocr(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Example Exporter")
+    pixmap = pymupdf.Pixmap(
+        pymupdf.csRGB, pymupdf.IRect(0, 0, 16, 16), False
+    )
+    pixmap.clear_with(255)
+    image = workflow.register_document(
+        case.case_id, "scanned-invoice.png", pixmap.tobytes("png")
+    )
+
+    class FixedOCR:
+        def extract_page_text(self, image_bytes: bytes, page_number: int) -> str:
+            assert image_bytes
+            assert page_number == 1
+            return "COMMERCIAL INVOICE\nInvoice No: INV-1\nCurrency: USD\nTotal Amount: 100"
+
+    result = DocumentIntelligenceService(
+        workflow.database, ocr_adapter=FixedOCR()
+    ).process_document(image)
+
+    assert result.pdf_status is PDFExtractionStatus.COMPLETE
+    assert result.document_type is DocumentType.COMMERCIAL_INVOICE
+    invoice_number = next(
+        evidence
+        for evidence in result.evidence_fields
+        if evidence.field_name == "document_number"
+    )
+    assert invoice_number.extraction_method is ExtractionMethod.OCR
+    workflow.save_evidence_review(
+        invoice_number.evidence_id,
+        "corrected",
+        corrected_value="INV-01",
+        review_note="Verified against the signed invoice.",
+    )
+    review = workflow.list_evidence_reviews([invoice_number.evidence_id])[
+        invoice_number.evidence_id
+    ]
+    assert review["review_status"] == "corrected"
+    assert review["corrected_value"] == "INV-01"
+
+
 def test_corrupt_pdf_errors_and_unknown_document_are_persisted(tmp_path) -> None:
     workflow = make_workflow(tmp_path)
     case = workflow.create_case("Example Exporter")
@@ -209,3 +252,80 @@ def test_corrupt_pdf_errors_and_unknown_document_are_persisted(tmp_path) -> None
     assert workflow.database.get_latest_document_extraction(corrupt_pdf.document_id)
     assert unknown.extraction_status is ExtractionStatus.UNKNOWN_DOCUMENT
     assert unknown.structured_document is None
+
+
+def test_workflow_auditor_flags_cross_document_mismatches_with_evidence(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Example Exporter")
+    workflow.register_document(
+        case.case_id,
+        "invoice.pdf",
+        make_pdf(
+            "COMMERCIAL INVOICE\nInvoice No: INV-1\nInvoice Date: 2026-11-30\n"
+            "Exporter: Example Exporter\nImporter: UAE Buyer\nCurrency: USD\n"
+            "Total Amount: USD 25000\nDescription of Goods: Cotton garments\n"
+            "Quantity: 100\nUnit of Measure: PCS"
+        ),
+    )
+    workflow.register_document(
+        case.case_id,
+        "packing-list.pdf",
+        make_pdf(
+            "PACKING LIST\nPacking List No: PL-1\nDescription of Goods: Cotton garment products\n"
+            "Quantity: 90\nUnit of Measure: PCS\nGross Weight: 500\nPackage Count: 20"
+        ),
+    )
+    workflow.register_document(
+        case.case_id,
+        "bill-of-lading.pdf",
+        make_pdf(
+            "BILL OF LADING\nBill of Lading No: BL-1\nExporter: Example Exporter\n"
+            "Importer: UAE Buyer\nDescription of Goods: Cotton garments\nQuantity: 100\n"
+            "Unit of Measure: PCS\nPort of Loading: Mumbai\nPort of Discharge: Jebel Ali\n"
+            "Vessel Name: Example Vessel"
+        ),
+    )
+
+    execution = workflow.run_foundation_workflow(case.case_id)
+    auditor = next(
+        result for result in execution.agent_results if result.agent_name == "document_auditor"
+    )
+    quantity_mismatch = next(
+        finding
+        for finding in auditor.findings
+        if finding.get("check_type") == "field_mismatch"
+        and finding.get("field_name") == "quantity"
+    )
+
+    assert auditor.status.value == "completed"
+    assert quantity_mismatch["severity"] == "critical"
+    assert quantity_mismatch["observed_values"]["invoice.pdf"] == "100"
+    assert quantity_mismatch["observed_values"]["packing-list.pdf"] == "90"
+    assert quantity_mismatch["evidence_ids"]
+    semantic_description_match = next(
+        finding
+        for finding in auditor.findings
+        if finding.get("check_type") == "semantic_match_needs_review"
+        and finding.get("field_name") == "goods_description"
+    )
+    assert semantic_description_match["severity"] == "warning"
+    assert semantic_description_match["token_similarity"] >= 0.65
+
+    saved_findings = workflow.list_review_findings(execution.workflow_id)
+    saved_quantity_mismatch = next(
+        finding
+        for finding in saved_findings
+        if finding["check_type"] == "field_mismatch"
+        and finding["field_name"] == "quantity"
+    )
+    assert saved_quantity_mismatch["status"] == "open"
+    assert workflow.resolve_review_finding(
+        saved_quantity_mismatch["finding_id"], "Packing list replaced after review."
+    )
+    resolved = next(
+        finding
+        for finding in workflow.list_review_findings(execution.workflow_id)
+        if finding["finding_id"] == saved_quantity_mismatch["finding_id"]
+    )
+    assert resolved["status"] == "resolved"
+    assert resolved["resolution_note"] == "Packing list replaced after review."

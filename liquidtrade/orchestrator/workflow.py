@@ -26,9 +26,11 @@ from liquidtrade.models import (
 )
 from liquidtrade.services.document_intelligence import DocumentIntelligenceService
 from liquidtrade.services.document_storage import DocumentStorage
+from liquidtrade.services.ocr import OCRAdapter
 from liquidtrade.tools.registry import (
     ToolRegistry,
     create_default_tool_registry,
+    register_document_audit_tool,
     register_document_processing_tool,
 )
 
@@ -51,6 +53,7 @@ class WorkflowOrchestrator:
         *,
         tool_registry: ToolRegistry | None = None,
         max_agent_retries: int = 1,
+        ocr_adapter: OCRAdapter | None = None,
     ) -> None:
         if not 0 <= max_agent_retries <= MAX_AGENT_RETRIES:
             raise ValueError(
@@ -58,7 +61,9 @@ class WorkflowOrchestrator:
             )
         self.database = database
         self.storage = storage
-        self.document_intelligence = DocumentIntelligenceService(database)
+        self.document_intelligence = DocumentIntelligenceService(
+            database, ocr_adapter=ocr_adapter
+        )
         self.tool_registry = (
             tool_registry
             if tool_registry is not None
@@ -68,6 +73,8 @@ class WorkflowOrchestrator:
             register_document_processing_tool(
                 self.tool_registry, self.document_intelligence
             )
+        if "audit_document_consistency" not in self.tool_registry.tool_names:
+            register_document_audit_tool(self.tool_registry, self.document_intelligence)
         self.max_agent_retries = max_agent_retries
         self.agents = [
             IntakeAgent(self.tool_registry),
@@ -115,11 +122,70 @@ class WorkflowOrchestrator:
         logger.info("Registered document %s for case %s", document.document_id, case_id)
         return document
 
+    def replace_document(
+        self,
+        case_id: str,
+        original_document_id: str,
+        original_filename: str,
+        content: bytes,
+    ) -> DocumentRecord:
+        """Store a corrected original and retain the previous version as history."""
+        original = self.database.get_document(original_document_id)
+        if original is None or original.case_id != case_id:
+            raise ValueError(f"Document not found for shipment case: {original_document_id}")
+        if not original.is_active:
+            raise ValueError("Only an active document can be replaced")
+        replacement = self.storage.save(case_id, original_filename, content).model_copy(
+            update={"replaces_document_id": original_document_id}
+        )
+        try:
+            self.database.replace_document(original_document_id, replacement)
+        except Exception:
+            self.storage.remove(replacement)
+            raise
+        self.database.update_case_status(
+            case_id, ShipmentStatus.DOCUMENTS_RECEIVED, datetime.now(timezone.utc)
+        )
+        logger.info(
+            "Replaced document %s with %s for case %s",
+            original_document_id,
+            replacement.document_id,
+            case_id,
+        )
+        return replacement
+
     def list_cases(self) -> list[ShipmentCase]:
         return self.database.list_cases()
 
     def list_documents(self, case_id: str) -> list[DocumentRecord]:
         return self.database.list_documents(case_id)
+
+    def list_document_history(self, case_id: str) -> list[DocumentRecord]:
+        return self.database.list_document_history(case_id)
+
+    def list_document_extractions(self, case_id: str):
+        """Return persisted extraction runs for use in case-review interfaces."""
+        return self.database.list_document_extractions(case_id)
+
+    def list_review_findings(self, workflow_id: str) -> list[dict[str, object]]:
+        return self.database.list_review_findings(workflow_id)
+
+    def resolve_review_finding(self, finding_id: str, resolution_note: str) -> bool:
+        return self.database.resolve_review_finding(finding_id, resolution_note)
+
+    def save_evidence_review(
+        self,
+        evidence_id: str,
+        review_status: str,
+        corrected_value: str | None = None,
+        review_note: str | None = None,
+    ) -> None:
+        self.database.save_evidence_review(
+            evidence_id, review_status, corrected_value, review_note
+        )
+
+    def list_evidence_reviews(self, evidence_ids: list[str]) -> dict[str, dict[str, str | None]]:
+        return self.database.list_evidence_reviews(evidence_ids)
 
     def list_agent_executions(self, case_id: str) -> list[AgentExecutionRecord]:
         return self.database.list_agent_executions(case_id)
@@ -275,6 +341,10 @@ class WorkflowOrchestrator:
             ):
                 raise RuntimeError(
                     f"Could not persist result for agent execution {execution.execution_id}"
+                )
+            if agent.name == "document_auditor" and result.findings:
+                self.database.create_review_findings(
+                    task.case_id, task.workflow_id, result.findings
                 )
             if (
                 result.status is AgentStatus.TIMED_OUT

@@ -212,7 +212,15 @@ def _collect_matches(
     pages: list[PDFPageText],
     rule: FieldRule,
 ) -> list[EvidenceField]:
-    matches: list[tuple[str, str, int, tuple[float, float, float, float] | None]] = []
+    matches: list[
+        tuple[
+            str,
+            str,
+            int,
+            tuple[float, float, float, float] | None,
+            ExtractionMethod,
+        ]
+    ] = []
     for page in pages:
         for block in page.blocks:
             for match in rule.pattern.finditer(block.text):
@@ -224,6 +232,11 @@ def _collect_matches(
                             _normalize_value(rule.field_name, raw_value),
                             block.page_number,
                             block.bounding_box,
+                            (
+                                ExtractionMethod.OCR
+                                if page.ocr_applied
+                                else ExtractionMethod.LABEL_PATTERN
+                            ),
                         )
                     )
 
@@ -247,7 +260,7 @@ def _collect_matches(
         if len(normalized_values) > 1
         else VerificationStatus.EXTRACTED
     )
-    for raw_value, normalized_value, page_number, bounding_box in matches:
+    for raw_value, normalized_value, page_number, bounding_box, extraction_method in matches:
         evidence.append(
             EvidenceField(
                 field_name=rule.field_name,
@@ -257,7 +270,7 @@ def _collect_matches(
                 source_filename=document.original_filename,
                 page_number=page_number,
                 bounding_box=bounding_box,
-                extraction_method=ExtractionMethod.LABEL_PATTERN,
+                extraction_method=extraction_method,
                 verification_status=verification_status,
             )
         )

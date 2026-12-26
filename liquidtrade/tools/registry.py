@@ -138,7 +138,6 @@ def register_document_processing_tool(
         ProcessDocumentsInput,
         ProcessDocumentsOutput,
     )
-
     if "process_documents" in registry.tool_names:
         return
     registry.register(
@@ -154,6 +153,40 @@ def register_document_processing_tool(
         timeout_seconds=30.0,
     )
 
+
+def register_document_audit_tool(
+    registry: ToolRegistry,
+    document_intelligence: "DocumentIntelligenceService",
+) -> None:
+    """Register an evidence-backed cross-document audit tool."""
+    from liquidtrade.services.document_consistency import audit_document_consistency
+    from liquidtrade.tools.agent_tools import AuditDocumentsInput, AuditDocumentsOutput
+
+    if "audit_document_consistency" in registry.tool_names:
+        return
+
+    def audit_documents(payload: AuditDocumentsInput) -> AuditDocumentsOutput:
+        extractions = []
+        for document in payload.documents:
+            latest = document_intelligence.database.get_latest_document_extraction(
+                document.document_id
+            )
+            extractions.append(
+                latest if latest is not None else document_intelligence.process_document(document)
+            )
+        return AuditDocumentsOutput(audit=audit_document_consistency(extractions))
+
+    registry.register(
+        name="audit_document_consistency",
+        description=(
+            "Check invoice, packing-list, and bill-of-lading fields for missing "
+            "documents and exact-value discrepancies."
+        ),
+        input_model=AuditDocumentsInput,
+        output_model=AuditDocumentsOutput,
+        handler=audit_documents,
+        timeout_seconds=30.0,
+    )
 
 def create_default_tool_registry(
     document_intelligence: "DocumentIntelligenceService | None" = None,
@@ -175,4 +208,5 @@ def create_default_tool_registry(
     )
     if document_intelligence is not None:
         register_document_processing_tool(registry, document_intelligence)
+        register_document_audit_tool(registry, document_intelligence)
     return registry

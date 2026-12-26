@@ -66,6 +66,8 @@ class Database:
                     storage_path TEXT NOT NULL,
                     content_type TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+                    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                    replaces_document_id TEXT REFERENCES documents(document_id),
                     uploaded_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_documents_case_id
@@ -154,8 +156,58 @@ class Database:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_active_case
                     ON channel_case_links(channel, external_user_id, conversation_id)
                     WHERE is_active = 1;
+                CREATE TABLE IF NOT EXISTS review_findings (
+                    finding_id TEXT PRIMARY KEY,
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    check_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    field_name TEXT,
+                    message TEXT NOT NULL,
+                    document_ids_json TEXT NOT NULL,
+                    evidence_ids_json TEXT NOT NULL,
+                    observed_values_json TEXT NOT NULL,
+                    token_similarity REAL,
+                    status TEXT NOT NULL DEFAULT 'open'
+                        CHECK (status IN ('open', 'resolved')),
+                    resolution_note TEXT,
+                    resolved_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_review_findings_workflow_id
+                    ON review_findings(workflow_id, status);
+                CREATE INDEX IF NOT EXISTS idx_review_findings_case_id
+                    ON review_findings(case_id, status);
+                CREATE TABLE IF NOT EXISTS evidence_reviews (
+                    evidence_id TEXT PRIMARY KEY
+                        REFERENCES evidence_fields(evidence_id) ON DELETE CASCADE,
+                    review_status TEXT NOT NULL
+                        CHECK (review_status IN ('confirmed', 'corrected', 'rejected')),
+                    corrected_value TEXT,
+                    review_note TEXT,
+                    reviewed_at TEXT NOT NULL
+                );
                 """
             )
+            document_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(documents)").fetchall()
+            }
+            if "is_active" not in document_columns:
+                connection.execute(
+                    "ALTER TABLE documents ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
+                )
+            if "replaces_document_id" not in document_columns:
+                connection.execute(
+                    "ALTER TABLE documents ADD COLUMN replaces_document_id TEXT"
+                )
+            finding_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(review_findings)").fetchall()
+            }
+            if "token_similarity" not in finding_columns:
+                connection.execute("ALTER TABLE review_findings ADD COLUMN token_similarity REAL")
 
     def create_case(self, case: ShipmentCase) -> ShipmentCase:
         with self._session() as connection:
@@ -306,8 +358,9 @@ class Database:
                 """
                 INSERT INTO documents (
                     document_id, case_id, original_filename, stored_filename,
-                    storage_path, content_type, size_bytes, uploaded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    storage_path, content_type, size_bytes, is_active,
+                    replaces_document_id, uploaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     document.document_id,
@@ -317,12 +370,73 @@ class Database:
                     document.storage_path,
                     document.content_type,
                     document.size_bytes,
+                    int(document.is_active),
+                    document.replaces_document_id,
                     document.uploaded_at.isoformat(),
                 ),
             )
         return document
 
+    def get_document(self, document_id: str) -> DocumentRecord | None:
+        with self._session() as connection:
+            row = connection.execute(
+                "SELECT * FROM documents WHERE document_id = ?", (document_id,)
+            ).fetchone()
+        return self._document_from_row(row) if row else None
+
+    def replace_document(
+        self, original_document_id: str, replacement: DocumentRecord
+    ) -> DocumentRecord:
+        """Deactivate one active original and atomically register its replacement."""
+        with self._session() as connection:
+            original = connection.execute(
+                "SELECT * FROM documents WHERE document_id = ?", (original_document_id,)
+            ).fetchone()
+            if original is None:
+                raise ValueError(f"Document not found: {original_document_id}")
+            if original["case_id"] != replacement.case_id:
+                raise ValueError("Replacement document must belong to the same case")
+            if not original["is_active"]:
+                raise ValueError("Only an active document can be replaced")
+            connection.execute(
+                "UPDATE documents SET is_active = 0 WHERE document_id = ?",
+                (original_document_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO documents (
+                    document_id, case_id, original_filename, stored_filename,
+                    storage_path, content_type, size_bytes, is_active,
+                    replaces_document_id, uploaded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    replacement.document_id,
+                    replacement.case_id,
+                    replacement.original_filename,
+                    replacement.stored_filename,
+                    replacement.storage_path,
+                    replacement.content_type,
+                    replacement.size_bytes,
+                    original_document_id,
+                    replacement.uploaded_at.isoformat(),
+                ),
+            )
+        return replacement
+
     def list_documents(self, case_id: str) -> list[DocumentRecord]:
+        with self._session() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM documents
+                WHERE case_id = ? AND is_active = 1
+                ORDER BY uploaded_at DESC
+                """,
+                (case_id,),
+            ).fetchall()
+        return [self._document_from_row(row) for row in rows]
+
+    def list_document_history(self, case_id: str) -> list[DocumentRecord]:
         with self._session() as connection:
             rows = connection.execute(
                 "SELECT * FROM documents WHERE case_id = ? ORDER BY uploaded_at DESC",
@@ -497,6 +611,149 @@ class Database:
             )
             for row in rows
         ]
+
+    def create_review_findings(
+        self, case_id: str, workflow_id: str, findings: list[dict[str, object]]
+    ) -> None:
+        """Persist auditor findings separately so reviewers can resolve them."""
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._session() as connection:
+            for finding in findings:
+                finding_id = finding.get("finding_id")
+                message = finding.get("message")
+                check_type = finding.get("check_type")
+                severity = finding.get("severity")
+                if not all(
+                    isinstance(value, str)
+                    for value in (finding_id, message, check_type, severity)
+                ):
+                    raise ValueError("Review findings must contain valid identifiers and text")
+                connection.execute(
+                    """
+                    INSERT INTO review_findings (
+                        finding_id, workflow_id, case_id, check_type, severity,
+                        field_name, message, document_ids_json, evidence_ids_json,
+                        observed_values_json, token_similarity, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        finding_id,
+                        workflow_id,
+                        case_id,
+                        check_type,
+                        severity,
+                        finding.get("field_name"),
+                        message,
+                        json.dumps(finding.get("document_ids", [])),
+                        json.dumps(finding.get("evidence_ids", [])),
+                        json.dumps(finding.get("observed_values", {})),
+                        finding.get("token_similarity"),
+                        created_at,
+                    ),
+                )
+
+    def list_review_findings(self, workflow_id: str) -> list[dict[str, object]]:
+        with self._session() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM review_findings
+                WHERE workflow_id = ?
+                ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END, created_at, finding_id
+                """,
+                (workflow_id,),
+            ).fetchall()
+        return [
+            {
+                "finding_id": row["finding_id"],
+                "check_type": row["check_type"],
+                "severity": row["severity"],
+                "field_name": row["field_name"],
+                "message": row["message"],
+                "document_ids": json.loads(row["document_ids_json"]),
+                "evidence_ids": json.loads(row["evidence_ids_json"]),
+                "observed_values": json.loads(row["observed_values_json"]),
+                "token_similarity": row["token_similarity"],
+                "status": row["status"],
+                "resolution_note": row["resolution_note"],
+                "resolved_at": row["resolved_at"],
+            }
+            for row in rows
+        ]
+
+    def resolve_review_finding(self, finding_id: str, resolution_note: str) -> bool:
+        if not resolution_note.strip():
+            raise ValueError("A resolution note is required")
+        with self._session() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE review_findings
+                SET status = 'resolved', resolution_note = ?, resolved_at = ?
+                WHERE finding_id = ? AND status = 'open'
+                """,
+                (
+                    resolution_note.strip(),
+                    datetime.now(timezone.utc).isoformat(),
+                    finding_id,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def save_evidence_review(
+        self,
+        evidence_id: str,
+        review_status: str,
+        corrected_value: str | None = None,
+        review_note: str | None = None,
+    ) -> None:
+        if review_status not in {"confirmed", "corrected", "rejected"}:
+            raise ValueError("Evidence review status is invalid")
+        if review_status == "corrected" and not (corrected_value or "").strip():
+            raise ValueError("A corrected value is required when correcting evidence")
+        with self._session() as connection:
+            evidence = connection.execute(
+                "SELECT evidence_id FROM evidence_fields WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+            if evidence is None:
+                raise ValueError(f"Evidence not found: {evidence_id}")
+            connection.execute(
+                """
+                INSERT INTO evidence_reviews (
+                    evidence_id, review_status, corrected_value, review_note, reviewed_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(evidence_id) DO UPDATE SET
+                    review_status = excluded.review_status,
+                    corrected_value = excluded.corrected_value,
+                    review_note = excluded.review_note,
+                    reviewed_at = excluded.reviewed_at
+                """,
+                (
+                    evidence_id,
+                    review_status,
+                    corrected_value.strip() if corrected_value else None,
+                    review_note.strip() if review_note else None,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+    def list_evidence_reviews(self, evidence_ids: list[str]) -> dict[str, dict[str, str | None]]:
+        if not evidence_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in evidence_ids)
+        with self._session() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM evidence_reviews WHERE evidence_id IN ({placeholders})",
+                evidence_ids,
+            ).fetchall()
+        return {
+            row["evidence_id"]: {
+                "review_status": row["review_status"],
+                "corrected_value": row["corrected_value"],
+                "review_note": row["review_note"],
+                "reviewed_at": row["reviewed_at"],
+            }
+            for row in rows
+        }
 
     def save_document_extraction(
         self, extraction: DocumentExtractionResult

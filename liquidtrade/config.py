@@ -16,6 +16,8 @@ class Settings:
     upload_dir: Path
     max_upload_size_bytes: int
     log_level: str
+    ocr_engine: str
+    tesseract_cmd: str | None
 
 
 def get_settings() -> Settings:
@@ -39,6 +41,8 @@ def get_settings() -> Settings:
         upload_dir=upload_dir,
         max_upload_size_bytes=max_upload_mb * 1024 * 1024,
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        ocr_engine=os.getenv("OCR_ENGINE", "disabled"),
+        tesseract_cmd=os.getenv("TESSERACT_CMD") or None,
     )
 
 

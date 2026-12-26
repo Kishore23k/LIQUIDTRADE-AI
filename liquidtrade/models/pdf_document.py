@@ -23,6 +23,7 @@ class PDFPageText(BaseModel):
     text: str = ""
     blocks: list[PDFTextBlock] = Field(default_factory=list)
     has_images: bool = False
+    ocr_applied: bool = False
 
 
 class PDFExtractionResult(BaseModel):
