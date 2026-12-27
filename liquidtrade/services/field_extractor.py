@@ -20,9 +20,11 @@ from liquidtrade.models import (
     ExtractionMethod,
     ExtractionStatus,
     InsuranceCertificate,
+    LetterOfCredit,
     ClassificationStatus,
     PDFPageText,
     PackingList,
+    PurchaseOrder,
     PDFExtractionResult,
     PDFExtractionStatus,
     VerificationStatus,
@@ -90,6 +92,19 @@ _COUNTRY_ORIGIN = r"country\s+of\s+origin\s*[:#-]\s*" + _TEXT
 _POLICY = r"policy(?:\s+number|\s+no\.?)\s*[:#-]\s*" + _TEXT
 _INSURED = r"insured(?:\s+name)?\s*[:#-]\s*" + _TEXT
 _INSURED_VALUE = r"insured\s+(?:value|amount)\s*[:#-]?\s*(?:[A-Z]{3}\s*)?" + _NUMBER
+_PO_NUMBER = r"(?:purchase\s+order|po)\s*(?:no\.?|number|#)\s*[:#-]?\s*(?P<value>[A-Z0-9][A-Z0-9/-]{0,99})"
+_LC_NUMBER = r"(?:letter\s+of\s+credit|lc)\s*(?:no\.?|number|#)\s*[:#-]?\s*(?P<value>[A-Z0-9][A-Z0-9/-]{0,99})"
+_DELIVERY_DATE = r"delivery\s+date\s*[:#-]\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_EXPIRY_DATE = r"(?:expiry|expiration)\s+date\s*[:#-]\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_LATEST_SHIPMENT_DATE = r"latest\s+shipment\s+date\s*[:#-]\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_SHIPMENT_DATE = r"shipment\s+date\s*[:#-]\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_ISSUING_BANK = r"issuing\s+bank\s*[:#-]\s*" + _TEXT
+_APPLICANT = r"applicant\s*[:#-]\s*" + _TEXT
+_BENEFICIARY = r"beneficiary\s*[:#-]\s*" + _TEXT
+_CREDIT_AMOUNT = r"(?:credit|lc)\s+amount\s*[:#-]?\s*(?:[A-Z]{3}\s*)?" + _NUMBER
+_INCOTERMS = r"incoterms?\s*[:#-]\s*(?P<value>[A-Z]{3})"
+_PAYMENT_TERMS = r"payment\s+terms?\s*[:#-]\s*" + _TEXT
+_REQUIRED_DOCUMENTS = r"required\s+documents?\s*[:#-]\s*" + _TEXT
 
 
 FIELD_RULES: dict[DocumentType, tuple[FieldRule, ...]] = {
@@ -139,6 +154,7 @@ FIELD_RULES: dict[DocumentType, tuple[FieldRule, ...]] = {
         _field("container_number", _CONTAINER),
         _field("vessel_name", _VESSEL, required=True),
         _field("voyage_number", _VOYAGE),
+        _field("shipment_date", _SHIPMENT_DATE),
     ),
     DocumentType.CERTIFICATE_OF_ORIGIN: (
         _field("document_number", _DOCUMENT_NUMBER, required=True),
@@ -168,6 +184,35 @@ FIELD_RULES: dict[DocumentType, tuple[FieldRule, ...]] = {
         _field("vessel_name", _VESSEL),
         _field("voyage_number", _VOYAGE),
     ),
+    DocumentType.PURCHASE_ORDER: (
+        _field("document_number", _PO_NUMBER, required=True),
+        _field("document_date", _DOCUMENT_DATE),
+        _field("exporter_name", _EXPORTER),
+        _field("importer_name", _IMPORTER, required=True),
+        _field("goods_description", _GOODS, required=True),
+        _field("hs_code", _HS_CODE),
+        _field("quantity", _QUANTITY, required=True),
+        _field("unit_of_measure", _UNIT),
+        _field("currency", _CURRENCY, required=True),
+        _field("total_value", _TOTAL_VALUE, required=True),
+        _field("incoterms", _INCOTERMS),
+        _field("payment_terms", _PAYMENT_TERMS),
+        _field("delivery_date", _DELIVERY_DATE),
+    ),
+    DocumentType.LETTER_OF_CREDIT: (
+        _field("document_number", _LC_NUMBER, required=True),
+        _field("issuing_bank", _ISSUING_BANK, required=True),
+        _field("applicant_name", _APPLICANT, required=True),
+        _field("beneficiary_name", _BENEFICIARY, required=True),
+        _field("currency", _CURRENCY, required=True),
+        _field("credit_amount", _CREDIT_AMOUNT, required=True),
+        _field("expiry_date", _EXPIRY_DATE, required=True),
+        _field("latest_shipment_date", _LATEST_SHIPMENT_DATE),
+        _field("port_of_loading", _PORT_LOADING),
+        _field("port_of_discharge", _PORT_DISCHARGE),
+        _field("incoterms", _INCOTERMS),
+        _field("required_documents", _REQUIRED_DOCUMENTS),
+    ),
 }
 
 SCHEMA_BY_TYPE: dict[DocumentType, type[BaseModel]] = {
@@ -176,6 +221,8 @@ SCHEMA_BY_TYPE: dict[DocumentType, type[BaseModel]] = {
     DocumentType.BILL_OF_LADING: BillOfLading,
     DocumentType.CERTIFICATE_OF_ORIGIN: CertificateOfOrigin,
     DocumentType.INSURANCE_CERTIFICATE: InsuranceCertificate,
+    DocumentType.PURCHASE_ORDER: PurchaseOrder,
+    DocumentType.LETTER_OF_CREDIT: LetterOfCredit,
 }
 
 _DECIMAL_FIELDS = {
@@ -184,6 +231,7 @@ _DECIMAL_FIELDS = {
     "gross_weight",
     "net_weight",
     "insured_value",
+    "credit_amount",
 }
 _INTEGER_FIELDS = {"package_count"}
 
@@ -282,9 +330,31 @@ def _schema_value(field_name: str, value: str) -> object:
         return Decimal(value)
     if field_name in _INTEGER_FIELDS:
         return int(value)
-    if field_name == "document_date":
+    if field_name in {
+        "document_date",
+        "delivery_date",
+        "expiry_date",
+        "latest_shipment_date",
+        "shipment_date",
+    }:
         return date.fromisoformat(value)
+    if field_name == "required_documents":
+        return _parse_required_documents(value)
     return value
+
+
+def _parse_required_documents(value: str) -> list[DocumentType]:
+    """Map explicitly named LC document clauses to supported document types only."""
+    normalized = " ".join(value.lower().replace("/", " ").split())
+    labels = (
+        ("commercial invoice", DocumentType.COMMERCIAL_INVOICE),
+        ("packing list", DocumentType.PACKING_LIST),
+        ("bill of lading", DocumentType.BILL_OF_LADING),
+        ("certificate of origin", DocumentType.CERTIFICATE_OF_ORIGIN),
+        ("insurance certificate", DocumentType.INSURANCE_CERTIFICATE),
+        ("purchase order", DocumentType.PURCHASE_ORDER),
+    )
+    return [document_type for label, document_type in labels if label in normalized]
 
 
 def extract_document_fields(

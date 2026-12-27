@@ -18,6 +18,7 @@ class ShipmentCase(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
     case_id: str = Field(default_factory=lambda: str(uuid4()))
+    organization_id: str | None = None
     case_reference: str = Field(default_factory=lambda: f"LT-{uuid4().hex[:8].upper()}")
     exporter_name: str = Field(min_length=1, max_length=200)
     buyer_name: str | None = Field(default=None, max_length=200)

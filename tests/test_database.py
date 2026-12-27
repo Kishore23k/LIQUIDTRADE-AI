@@ -50,6 +50,26 @@ def test_status_update_and_missing_case(tmp_path) -> None:
     )
 
 
+def test_default_validation_rules_are_seeded_and_can_be_disabled(tmp_path) -> None:
+    database = Database(tmp_path / "test.db")
+    database.initialize()
+
+    rules = database.list_validation_rules()
+
+    assert {rule.rule_id for rule in rules} >= {
+        "required-commercial-invoice-v1",
+        "required-packing-list-v1",
+        "required-bill-of-lading-v1",
+    }
+    assert database.set_validation_rule_active("required-bill-of-lading-v1", False)
+    disabled = next(
+        rule
+        for rule in database.list_validation_rules()
+        if rule.rule_id == "required-bill-of-lading-v1"
+    )
+    assert not disabled.is_active
+
+
 def test_workflow_and_agent_execution_history_round_trip(tmp_path) -> None:
     database = Database(tmp_path / "test.db")
     database.initialize()

@@ -23,6 +23,7 @@ from liquidtrade.models import (
     WorkflowExecution,
     WorkflowExecutionSummary,
     WorkflowStatus,
+    ValidationRule,
 )
 from liquidtrade.services.document_intelligence import DocumentIntelligenceService
 from liquidtrade.services.document_storage import DocumentStorage
@@ -93,8 +94,10 @@ class WorkflowOrchestrator:
         commodity: str | None = None,
         origin: str | None = None,
         destination: str | None = None,
+        organization_id: str | None = None,
     ) -> ShipmentCase:
         case = ShipmentCase(
+            organization_id=organization_id,
             exporter_name=exporter_name.strip(),
             buyer_name=buyer_name or None,
             commodity=commodity or None,
@@ -154,8 +157,32 @@ class WorkflowOrchestrator:
         )
         return replacement
 
-    def list_cases(self) -> list[ShipmentCase]:
-        return self.database.list_cases()
+    def list_cases(self, organization_id: str | None = None) -> list[ShipmentCase]:
+        return self.database.list_cases(organization_id)
+
+    def add_case_comment(self, case_id: str, user_id: str, comment_text: str) -> None:
+        self.database.add_case_comment(case_id, user_id, comment_text)
+
+    def list_case_comments(self, case_id: str) -> list[dict[str, str]]:
+        return self.database.list_case_comments(case_id)
+
+    def create_case_task(self, case_id: str, title: str, assigned_user_id: str | None, due_date: str | None, created_by_user_id: str, finding_id: str | None = None) -> None:
+        self.database.create_case_task(case_id, title, assigned_user_id, due_date, created_by_user_id, finding_id)
+
+    def list_case_tasks(self, case_id: str) -> list[dict[str, object]]:
+        return self.database.list_case_tasks(case_id)
+
+    def complete_case_task(self, task_id: str) -> bool:
+        return self.database.complete_case_task(task_id)
+
+    def list_validation_rules(self) -> list[ValidationRule]:
+        return self.database.list_validation_rules()
+
+    def create_validation_rule(self, rule: ValidationRule) -> ValidationRule:
+        return self.database.create_validation_rule(rule)
+
+    def set_validation_rule_active(self, rule_id: str, is_active: bool) -> bool:
+        return self.database.set_validation_rule_active(rule_id, is_active)
 
     def list_documents(self, case_id: str) -> list[DocumentRecord]:
         return self.database.list_documents(case_id)

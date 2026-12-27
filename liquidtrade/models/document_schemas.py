@@ -14,6 +14,8 @@ class DocumentType(StrEnum):
     BILL_OF_LADING = "bill_of_lading"
     CERTIFICATE_OF_ORIGIN = "certificate_of_origin"
     INSURANCE_CERTIFICATE = "insurance_certificate"
+    PURCHASE_ORDER = "purchase_order"
+    LETTER_OF_CREDIT = "letter_of_credit"
     UNKNOWN = "unknown"
 
 
@@ -61,6 +63,7 @@ class BillOfLading(BaseDocumentData):
     )
     vessel_name: str | None = Field(default=None, max_length=200)
     voyage_number: str | None = Field(default=None, max_length=100)
+    shipment_date: date | None = None
 
 
 class CertificateOfOrigin(BaseDocumentData):
@@ -84,6 +87,30 @@ class InsuranceCertificate(BaseDocumentData):
     voyage_number: str | None = Field(default=None, max_length=100)
 
 
+class PurchaseOrder(BaseDocumentData):
+    document_type: Literal[DocumentType.PURCHASE_ORDER] = DocumentType.PURCHASE_ORDER
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    total_value: Decimal | None = Field(default=None, ge=0)
+    incoterms: str | None = Field(default=None, max_length=20)
+    payment_terms: str | None = Field(default=None, max_length=300)
+    delivery_date: date | None = None
+
+
+class LetterOfCredit(BaseDocumentData):
+    document_type: Literal[DocumentType.LETTER_OF_CREDIT] = DocumentType.LETTER_OF_CREDIT
+    issuing_bank: str | None = Field(default=None, max_length=300)
+    applicant_name: str | None = Field(default=None, max_length=300)
+    beneficiary_name: str | None = Field(default=None, max_length=300)
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    credit_amount: Decimal | None = Field(default=None, ge=0)
+    expiry_date: date | None = None
+    latest_shipment_date: date | None = None
+    port_of_loading: str | None = Field(default=None, max_length=200)
+    port_of_discharge: str | None = Field(default=None, max_length=200)
+    incoterms: str | None = Field(default=None, max_length=20)
+    required_documents: list[DocumentType] = Field(default_factory=list)
+
+
 DocumentData = Annotated[
     Union[
         CommercialInvoice,
@@ -91,6 +118,8 @@ DocumentData = Annotated[
         BillOfLading,
         CertificateOfOrigin,
         InsuranceCertificate,
+        PurchaseOrder,
+        LetterOfCredit,
     ],
     Field(discriminator="document_type"),
 ]

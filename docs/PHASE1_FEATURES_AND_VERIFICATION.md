@@ -56,6 +56,13 @@ Phase 1 turns LiquidTrade AI from a case/document store into a usable export-doc
 - Similar wording, such as `Cotton garments` and `Cotton garment products`, produces a review warning with token similarity.
 - Clearly different descriptions remain critical discrepancies.
 
+### 9. Configurable rules engine
+
+- Default versioned rules require a commercial invoice, packing list, and bill of lading.
+- Case Review can enable or disable a rule and add required-document rules.
+- It can also add a minimum insurance-coverage rule, such as insured value at least 110% of invoice total.
+- Findings retain the rule ID and version that created them. Rule updates apply to future pre-check runs and do not rewrite history.
+
 ## Installation
 
 ```powershell
@@ -81,6 +88,7 @@ For optional OCR, install the Tesseract executable separately, then edit `.env` 
 8. Replace the incorrect document. Confirm the new file is active and the old one appears as replaced in version history.
 9. Run the pre-check again. Confirm the active replacement is used.
 10. Download the PDF and CSV reports. Confirm case details, findings, and resolution notes are present.
+11. Open **Pre-check rule configuration**, disable a default requirement or add an insurance-coverage threshold, then run a new pre-check and confirm the rule-specific finding appears.
 
 ## Automated verification
 

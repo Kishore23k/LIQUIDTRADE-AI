@@ -98,6 +98,25 @@ can use. The core agent implementations do not import Telegram code.
   The document auditor also raises a review warning when goods descriptions use
   similar wording based on deterministic token overlap; it does not treat this
   as an automatic match or an AI confidence score.
+- Configurable pre-check rules are persisted in SQLite. The initial local rule
+  set requires a commercial invoice, packing list, and bill of lading. Case
+  Review can enable/disable rules and add required-document or minimum
+  insurance-to-invoice coverage rules. Rule changes apply only to future runs.
+- Purchase Orders and Letters of Credit are supported document types. Their
+  labelled fields are extracted with evidence; purchase-order quantities,
+  currency, and values are compared with invoices, while LC currency, ports,
+  applicant, and beneficiary can be compared with shipment documents.
+  Explicitly labelled LC required-document clauses create critical checklist
+  findings when a supported required document is absent from the active pack.
+  Explicit Bill of Lading shipment dates are also checked against the LC latest
+  shipment date, and internally inconsistent LC shipment/expiry windows are flagged.
+- Case Review includes a submission checklist that combines active required-document
+  rules and explicitly listed LC documents. It reports required, uploaded,
+  validated, missing, and needs-review counts, plus a non-decision readiness state.
+- The Streamlit dashboard now requires an initial organization administrator
+  setup, then local sign-in. Cases are scoped to the signed-in organization and
+  dashboard actions are restricted by admin, manager, preparer, reviewer, and
+  auditor roles. This is a local deployment foundation, not yet enterprise SSO.
 - Messaging: channel-independent message/response contracts, Telegram private
   chat routing, case linking, PDF upload acknowledgements, and status responses.
   Telegram transport requires a user-provided token and has not been live-tested.

@@ -160,6 +160,7 @@ def register_document_audit_tool(
 ) -> None:
     """Register an evidence-backed cross-document audit tool."""
     from liquidtrade.services.document_consistency import audit_document_consistency
+    from liquidtrade.services.rule_engine import RuleEngine
     from liquidtrade.tools.agent_tools import AuditDocumentsInput, AuditDocumentsOutput
 
     if "audit_document_consistency" in registry.tool_names:
@@ -174,7 +175,13 @@ def register_document_audit_tool(
             extractions.append(
                 latest if latest is not None else document_intelligence.process_document(document)
             )
-        return AuditDocumentsOutput(audit=audit_document_consistency(extractions))
+        audit = audit_document_consistency(extractions, required_document_types=())
+        rule_findings = RuleEngine().evaluate(
+            document_intelligence.database.list_validation_rules(), extractions
+        )
+        return AuditDocumentsOutput(
+            audit=audit.model_copy(update={"checks": audit.checks + rule_findings})
+        )
 
     registry.register(
         name="audit_document_consistency",

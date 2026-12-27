@@ -99,6 +99,28 @@ _RULES = (
         "Insured value or amount",
         r"\binsured\s+(?:value|amount)\b",
     ),
+    _rule(DocumentType.PURCHASE_ORDER, "Purchase Order", r"\bpurchase\s+order\b", 3),
+    _rule(
+        DocumentType.PURCHASE_ORDER,
+        "PO number",
+        r"\b(?:purchase\s+order|po)\s*(?:no\.?|number|#)\b",
+    ),
+    _rule(
+        DocumentType.PURCHASE_ORDER,
+        "Delivery date",
+        r"\bdelivery\s+date\b",
+    ),
+    _rule(DocumentType.LETTER_OF_CREDIT, "Letter of Credit", r"\bletter\s+of\s+credit\b", 3),
+    _rule(
+        DocumentType.LETTER_OF_CREDIT,
+        "LC number",
+        r"\b(?:letter\s+of\s+credit|lc)\s*(?:no\.?|number|#)\b",
+    ),
+    _rule(
+        DocumentType.LETTER_OF_CREDIT,
+        "Issuing bank",
+        r"\bissuing\s+bank\b",
+    ),
 )
 
 

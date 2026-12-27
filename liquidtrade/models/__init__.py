@@ -18,7 +18,9 @@ from liquidtrade.models.document_schemas import (
     DocumentData,
     DocumentType,
     InsuranceCertificate,
+    LetterOfCredit,
     PackingList,
+    PurchaseOrder,
 )
 from liquidtrade.models.evidence import (
     EvidenceField,
@@ -37,6 +39,17 @@ from liquidtrade.models.workflow import (
     WorkflowExecution,
     WorkflowExecutionSummary,
     WorkflowStatus,
+)
+from liquidtrade.models.validation_rule import (
+    RuleSeverity,
+    RuleType,
+    ValidationRule,
+)
+from liquidtrade.models.identity import (
+    AuthenticatedSession,
+    Organization,
+    OrganizationRole,
+    UserAccount,
 )
 
 __all__ = [
@@ -58,7 +71,9 @@ __all__ = [
     "ExtractionMethod",
     "ExtractionStatus",
     "InsuranceCertificate",
+    "LetterOfCredit",
     "PackingList",
+    "PurchaseOrder",
     "PDFExtractionResult",
     "PDFExtractionStatus",
     "PDFPageText",
@@ -70,4 +85,11 @@ __all__ = [
     "WorkflowExecutionSummary",
     "WorkflowStatus",
     "VerificationStatus",
+    "RuleSeverity",
+    "RuleType",
+    "ValidationRule",
+    "AuthenticatedSession",
+    "Organization",
+    "OrganizationRole",
+    "UserAccount",
 ]

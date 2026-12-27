@@ -20,6 +20,13 @@ from liquidtrade.models import (
     WorkflowExecutionSummary,
     WorkflowStatus,
 )
+from liquidtrade.models.identity import (
+    AuthenticatedSession,
+    Organization,
+    OrganizationRole,
+    UserAccount,
+)
+from liquidtrade.models.validation_rule import ValidationRule
 
 
 class Database:
@@ -46,8 +53,41 @@ class Database:
         with self._session() as connection:
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS organizations (
+                    organization_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    password_salt TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS organization_memberships (
+                    organization_id TEXT NOT NULL REFERENCES organizations(organization_id),
+                    user_id TEXT NOT NULL REFERENCES users(user_id),
+                    role TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (organization_id, user_id)
+                );
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    event_id TEXT PRIMARY KEY,
+                    organization_id TEXT REFERENCES organizations(organization_id),
+                    user_id TEXT REFERENCES users(user_id),
+                    action TEXT NOT NULL,
+                    resource_type TEXT NOT NULL,
+                    resource_id TEXT,
+                    details_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_events_organization
+                    ON audit_events(organization_id, created_at);
                 CREATE TABLE IF NOT EXISTS shipment_cases (
                     case_id TEXT PRIMARY KEY,
+                    organization_id TEXT REFERENCES organizations(organization_id),
                     case_reference TEXT NOT NULL UNIQUE,
                     exporter_name TEXT NOT NULL,
                     buyer_name TEXT,
@@ -169,6 +209,8 @@ class Database:
                     evidence_ids_json TEXT NOT NULL,
                     observed_values_json TEXT NOT NULL,
                     token_similarity REAL,
+                    rule_id TEXT,
+                    rule_version INTEGER,
                     status TEXT NOT NULL DEFAULT 'open'
                         CHECK (status IN ('open', 'resolved')),
                     resolution_note TEXT,
@@ -188,6 +230,38 @@ class Database:
                     review_note TEXT,
                     reviewed_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS validation_rules (
+                    rule_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    rule_type TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    configuration_json TEXT NOT NULL,
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS case_comments (
+                    comment_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id) ON DELETE CASCADE,
+                    user_id TEXT REFERENCES users(user_id),
+                    comment_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS case_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id) ON DELETE CASCADE,
+                    finding_id TEXT REFERENCES review_findings(finding_id),
+                    title TEXT NOT NULL,
+                    assigned_user_id TEXT REFERENCES users(user_id),
+                    due_date TEXT,
+                    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'completed')),
+                    created_by_user_id TEXT REFERENCES users(user_id),
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_case_tasks_case_id ON case_tasks(case_id, status);
                 """
             )
             document_columns = {
@@ -202,24 +276,363 @@ class Database:
                 connection.execute(
                     "ALTER TABLE documents ADD COLUMN replaces_document_id TEXT"
                 )
+            case_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(shipment_cases)").fetchall()
+            }
+            if "organization_id" not in case_columns:
+                connection.execute("ALTER TABLE shipment_cases ADD COLUMN organization_id TEXT")
             finding_columns = {
                 row["name"]
                 for row in connection.execute("PRAGMA table_info(review_findings)").fetchall()
             }
             if "token_similarity" not in finding_columns:
                 connection.execute("ALTER TABLE review_findings ADD COLUMN token_similarity REAL")
+            if "rule_id" not in finding_columns:
+                connection.execute("ALTER TABLE review_findings ADD COLUMN rule_id TEXT")
+            if "rule_version" not in finding_columns:
+                connection.execute("ALTER TABLE review_findings ADD COLUMN rule_version INTEGER")
+            self._seed_default_validation_rules(connection)
+
+    @staticmethod
+    def _seed_default_validation_rules(connection: sqlite3.Connection) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        defaults = (
+            (
+                "required-commercial-invoice-v1",
+                "Commercial invoice required",
+                "The default export pack requires a commercial invoice.",
+                "required_document",
+                "warning",
+                {"document_type": "commercial_invoice"},
+            ),
+            (
+                "required-packing-list-v1",
+                "Packing list required",
+                "The default export pack requires a packing list.",
+                "required_document",
+                "warning",
+                {"document_type": "packing_list"},
+            ),
+            (
+                "required-bill-of-lading-v1",
+                "Bill of lading required",
+                "The default export pack requires a bill of lading.",
+                "required_document",
+                "warning",
+                {"document_type": "bill_of_lading"},
+            ),
+        )
+        for rule_id, name, description, rule_type, severity, configuration in defaults:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO validation_rules (
+                    rule_id, name, description, rule_type, severity,
+                    configuration_json, version, is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)
+                """,
+                (
+                    rule_id,
+                    name,
+                    description,
+                    rule_type,
+                    severity,
+                    json.dumps(configuration),
+                    now,
+                    now,
+                ),
+            )
+
+    def list_validation_rules(self) -> list[ValidationRule]:
+        with self._session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM validation_rules ORDER BY name, rule_id"
+            ).fetchall()
+        return [
+            ValidationRule(
+                rule_id=row["rule_id"],
+                name=row["name"],
+                description=row["description"],
+                rule_type=row["rule_type"],
+                severity=row["severity"],
+                configuration=json.loads(row["configuration_json"]),
+                version=row["version"],
+                is_active=bool(row["is_active"]),
+            )
+            for row in rows
+        ]
+
+    def create_validation_rule(self, rule: ValidationRule) -> ValidationRule:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._session() as connection:
+            connection.execute(
+                """
+                INSERT INTO validation_rules (
+                    rule_id, name, description, rule_type, severity,
+                    configuration_json, version, is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule.rule_id,
+                    rule.name,
+                    rule.description,
+                    rule.rule_type.value,
+                    rule.severity.value,
+                    json.dumps(rule.configuration),
+                    rule.version,
+                    int(rule.is_active),
+                    now,
+                    now,
+                ),
+            )
+        return rule
+
+    def set_validation_rule_active(self, rule_id: str, is_active: bool) -> bool:
+        with self._session() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE validation_rules
+                SET is_active = ?, updated_at = ?
+                WHERE rule_id = ?
+                """,
+                (int(is_active), datetime.now(timezone.utc).isoformat(), rule_id),
+            )
+        return cursor.rowcount == 1
+
+    def has_users(self) -> bool:
+        with self._session() as connection:
+            return connection.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None
+
+    def create_initial_admin(
+        self,
+        organization: Organization,
+        user: UserAccount,
+        password_hash: str,
+        password_salt: str,
+    ) -> AuthenticatedSession:
+        with self._session() as connection:
+            if connection.execute("SELECT 1 FROM users LIMIT 1").fetchone() is not None:
+                raise ValueError("An initial administrator already exists")
+            connection.execute(
+                "INSERT INTO organizations (organization_id, name, created_at) VALUES (?, ?, ?)",
+                (organization.organization_id, organization.name, organization.created_at.isoformat()),
+            )
+            connection.execute(
+                """
+                INSERT INTO users (user_id, username, password_hash, password_salt, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user.user_id,
+                    user.username,
+                    password_hash,
+                    password_salt,
+                    int(user.is_active),
+                    user.created_at.isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_memberships (organization_id, user_id, role, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    organization.organization_id,
+                    user.user_id,
+                    OrganizationRole.ADMIN.value,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE shipment_cases
+                SET organization_id = ?
+                WHERE organization_id IS NULL
+                """,
+                (organization.organization_id,),
+            )
+        return AuthenticatedSession(
+            user_id=user.user_id,
+            username=user.username,
+            organization_id=organization.organization_id,
+            organization_name=organization.name,
+            role=OrganizationRole.ADMIN,
+        )
+
+    def get_user_auth_record(self, username: str) -> sqlite3.Row | None:
+        with self._session() as connection:
+            return connection.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)
+            ).fetchone()
+
+    def get_user_session(self, user_id: str) -> AuthenticatedSession | None:
+        with self._session() as connection:
+            row = connection.execute(
+                """
+                SELECT u.user_id, u.username, o.organization_id, o.name AS organization_name, m.role
+                FROM users u
+                JOIN organization_memberships m ON m.user_id = u.user_id
+                JOIN organizations o ON o.organization_id = m.organization_id
+                WHERE u.user_id = ? AND u.is_active = 1
+                ORDER BY m.created_at
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return AuthenticatedSession(
+            user_id=row["user_id"],
+            username=row["username"],
+            organization_id=row["organization_id"],
+            organization_name=row["organization_name"],
+            role=OrganizationRole(row["role"]),
+        )
+
+    def create_organization_member(
+        self,
+        organization_id: str,
+        user: UserAccount,
+        password_hash: str,
+        password_salt: str,
+        role: OrganizationRole,
+    ) -> UserAccount:
+        with self._session() as connection:
+            organization = connection.execute(
+                "SELECT 1 FROM organizations WHERE organization_id = ?", (organization_id,)
+            ).fetchone()
+            if organization is None:
+                raise ValueError("Organization not found")
+            connection.execute(
+                """
+                INSERT INTO users (user_id, username, password_hash, password_salt, is_active, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user.user_id,
+                    user.username,
+                    password_hash,
+                    password_salt,
+                    int(user.is_active),
+                    user.created_at.isoformat(),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO organization_memberships (organization_id, user_id, role, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (organization_id, user.user_id, role.value, datetime.now(timezone.utc).isoformat()),
+            )
+        return user
+
+    def list_organization_members(self, organization_id: str) -> list[dict[str, object]]:
+        with self._session() as connection:
+            rows = connection.execute(
+                """
+                SELECT u.user_id, u.username, u.is_active, u.created_at, m.role
+                FROM users u JOIN organization_memberships m ON m.user_id = u.user_id
+                WHERE m.organization_id = ? ORDER BY u.username
+                """,
+                (organization_id,),
+            ).fetchall()
+        return [
+            {
+                "user_id": row["user_id"],
+                "username": row["username"],
+                "is_active": bool(row["is_active"]),
+                "role": row["role"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def record_audit_event(
+        self,
+        organization_id: str | None,
+        user_id: str | None,
+        action: str,
+        resource_type: str,
+        resource_id: str | None = None,
+        details: dict[str, object] | None = None,
+    ) -> None:
+        with self._session() as connection:
+            connection.execute(
+                """
+                INSERT INTO audit_events (
+                    event_id, organization_id, user_id, action, resource_type,
+                    resource_id, details_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    organization_id,
+                    user_id,
+                    action,
+                    resource_type,
+                    resource_id,
+                    json.dumps(details or {}),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+    def add_case_comment(self, case_id: str, user_id: str, comment_text: str) -> None:
+        if not comment_text.strip():
+            raise ValueError("Comment must not be blank")
+        with self._session() as connection:
+            connection.execute(
+                "INSERT INTO case_comments VALUES (?, ?, ?, ?, ?)",
+                (str(uuid4()), case_id, user_id, comment_text.strip(), datetime.now(timezone.utc).isoformat()),
+            )
+
+    def list_case_comments(self, case_id: str) -> list[dict[str, str]]:
+        with self._session() as connection:
+            rows = connection.execute(
+                """SELECT c.comment_text, c.created_at, COALESCE(u.username, 'System') AS username
+                FROM case_comments c LEFT JOIN users u ON u.user_id = c.user_id
+                WHERE c.case_id = ? ORDER BY c.created_at DESC""", (case_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_case_task(self, case_id: str, title: str, assigned_user_id: str | None, due_date: str | None, created_by_user_id: str, finding_id: str | None = None) -> None:
+        if not title.strip():
+            raise ValueError("Task title must not be blank")
+        with self._session() as connection:
+            connection.execute(
+                """INSERT INTO case_tasks (task_id, case_id, finding_id, title, assigned_user_id, due_date, created_by_user_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid4()), case_id, finding_id, title.strip(), assigned_user_id, due_date, created_by_user_id, datetime.now(timezone.utc).isoformat()),
+            )
+
+    def list_case_tasks(self, case_id: str) -> list[dict[str, object]]:
+        with self._session() as connection:
+            rows = connection.execute(
+                """SELECT t.*, COALESCE(u.username, 'Unassigned') AS assigned_username
+                FROM case_tasks t LEFT JOIN users u ON u.user_id = t.assigned_user_id
+                WHERE t.case_id = ? ORDER BY t.status, t.due_date, t.created_at DESC""", (case_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def complete_case_task(self, task_id: str) -> bool:
+        with self._session() as connection:
+            cursor = connection.execute(
+                "UPDATE case_tasks SET status = 'completed', completed_at = ? WHERE task_id = ? AND status = 'open'",
+                (datetime.now(timezone.utc).isoformat(), task_id),
+            )
+        return cursor.rowcount == 1
 
     def create_case(self, case: ShipmentCase) -> ShipmentCase:
         with self._session() as connection:
             connection.execute(
                 """
                 INSERT INTO shipment_cases (
-                    case_id, case_reference, exporter_name, buyer_name,
+                    case_id, organization_id, case_reference, exporter_name, buyer_name,
                     commodity, origin, destination, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     case.case_id,
+                    case.organization_id,
                     case.case_reference,
                     case.exporter_name,
                     case.buyer_name,
@@ -240,11 +653,20 @@ class Database:
             ).fetchone()
         return self._case_from_row(row) if row else None
 
-    def list_cases(self) -> list[ShipmentCase]:
+    def list_cases(self, organization_id: str | None = None) -> list[ShipmentCase]:
         with self._session() as connection:
-            rows = connection.execute(
-                "SELECT * FROM shipment_cases ORDER BY created_at DESC"
-            ).fetchall()
+            if organization_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM shipment_cases ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM shipment_cases
+                    WHERE organization_id = ? ORDER BY created_at DESC
+                    """,
+                    (organization_id,),
+                ).fetchall()
         return [self._case_from_row(row) for row in rows]
 
     def link_channel_case(
@@ -633,8 +1055,8 @@ class Database:
                     INSERT INTO review_findings (
                         finding_id, workflow_id, case_id, check_type, severity,
                         field_name, message, document_ids_json, evidence_ids_json,
-                        observed_values_json, token_similarity, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        observed_values_json, token_similarity, rule_id, rule_version, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         finding_id,
@@ -648,6 +1070,8 @@ class Database:
                         json.dumps(finding.get("evidence_ids", [])),
                         json.dumps(finding.get("observed_values", {})),
                         finding.get("token_similarity"),
+                        finding.get("rule_id"),
+                        finding.get("rule_version"),
                         created_at,
                     ),
                 )
@@ -673,6 +1097,8 @@ class Database:
                 "evidence_ids": json.loads(row["evidence_ids_json"]),
                 "observed_values": json.loads(row["observed_values_json"]),
                 "token_similarity": row["token_similarity"],
+                "rule_id": row["rule_id"],
+                "rule_version": row["rule_version"],
                 "status": row["status"],
                 "resolution_note": row["resolution_note"],
                 "resolved_at": row["resolved_at"],

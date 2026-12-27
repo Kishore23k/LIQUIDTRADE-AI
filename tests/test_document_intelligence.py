@@ -15,6 +15,7 @@ from liquidtrade.models import (
 )
 from liquidtrade.orchestrator.workflow import WorkflowOrchestrator
 from liquidtrade.services.document_classifier import classify_document
+from liquidtrade.services.document_consistency import audit_document_consistency
 from liquidtrade.services.document_intelligence import DocumentIntelligenceService
 from liquidtrade.services.document_storage import DocumentStorage
 from liquidtrade.tools.pdf_extractor import extract_pdf_document
@@ -46,6 +47,8 @@ def test_classifier_identifies_supported_document_types() -> None:
         DocumentType.BILL_OF_LADING: "BILL OF LADING\nPort of Loading: Mumbai",
         DocumentType.CERTIFICATE_OF_ORIGIN: "CERTIFICATE OF ORIGIN\nIndia",
         DocumentType.INSURANCE_CERTIFICATE: "INSURANCE CERTIFICATE\nPolicy Number: P-1",
+        DocumentType.PURCHASE_ORDER: "PURCHASE ORDER\nPO Number: PO-1",
+        DocumentType.LETTER_OF_CREDIT: "LETTER OF CREDIT\nLC Number: LC-1",
     }
 
     for expected_type, text in text_by_type.items():
@@ -252,6 +255,69 @@ def test_corrupt_pdf_errors_and_unknown_document_are_persisted(tmp_path) -> None
     assert workflow.database.get_latest_document_extraction(corrupt_pdf.document_id)
     assert unknown.extraction_status is ExtractionStatus.UNKNOWN_DOCUMENT
     assert unknown.structured_document is None
+
+
+def test_purchase_order_and_letter_of_credit_fields_are_extracted(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Example Exporter")
+    purchase_order = workflow.register_document(
+        case.case_id,
+        "purchase-order.pdf",
+        make_pdf(
+            "PURCHASE ORDER\nPO Number: PO-100\nBuyer: UAE Buyer\n"
+            "Description of Goods: Cotton garments\nQuantity: 100\nUnit of Measure: PCS\n"
+            "Currency: USD\nTotal Amount: USD 25000\nIncoterm: CIF\n"
+            "Delivery Date: 2026-12-20"
+        ),
+    )
+    letter_of_credit = workflow.register_document(
+        case.case_id,
+        "letter-of-credit.pdf",
+        make_pdf(
+            "LETTER OF CREDIT\nLC Number: LC-200\nIssuing Bank: Example Bank\n"
+            "Applicant: UAE Buyer\nBeneficiary: Example Exporter\nCurrency: USD\n"
+            "LC Amount: USD 30000\nExpiry Date: 2026-12-31\n"
+            "Latest Shipment Date: 2026-12-20\nPort of Loading: Mumbai\n"
+            "Port of Discharge: Jebel Ali\nIncoterm: CIF\n"
+            "Required Documents: Commercial Invoice, Insurance Certificate"
+        ),
+    )
+    late_bill = workflow.register_document(
+        case.case_id,
+        "late-bill.pdf",
+        make_pdf(
+            "BILL OF LADING\nBill of Lading No: BL-300\nExporter: Example Exporter\n"
+            "Importer: UAE Buyer\nPort of Loading: Mumbai\nPort of Discharge: Jebel Ali\n"
+            "Vessel Name: Example Vessel\nShipment Date: 2026-12-21"
+        ),
+    )
+    service = DocumentIntelligenceService(workflow.database)
+
+    po_result = service.process_document(purchase_order)
+    lc_result = service.process_document(letter_of_credit)
+    bill_result = service.process_document(late_bill)
+
+    assert po_result.document_type is DocumentType.PURCHASE_ORDER
+    assert po_result.structured_document.document_number == "PO-100"
+    assert po_result.structured_document.total_value == Decimal("25000")
+    assert lc_result.document_type is DocumentType.LETTER_OF_CREDIT
+    assert lc_result.structured_document.document_number == "LC-200"
+    assert lc_result.structured_document.credit_amount == Decimal("30000")
+    assert lc_result.structured_document.required_documents == [
+        DocumentType.COMMERCIAL_INVOICE,
+        DocumentType.INSURANCE_CERTIFICATE,
+    ]
+    assert bill_result.structured_document.shipment_date.isoformat() == "2026-12-21"
+    checklist = audit_document_consistency([lc_result, bill_result])
+    assert any(
+        finding.check_type == "lc_required_document_missing"
+        and "Insurance Certificate" in finding.message
+        for finding in checklist.checks
+    )
+    assert any(
+        finding.check_type == "lc_latest_shipment_date_exceeded"
+        for finding in checklist.checks
+    )
 
 
 def test_workflow_auditor_flags_cross_document_mismatches_with_evidence(tmp_path) -> None:
