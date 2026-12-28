@@ -116,6 +116,8 @@ class MessageRouter:
         workflows = self.workflow.list_workflow_executions(case.case_id)
         latest = workflows[0] if workflows else None
         agent_statuses: list[AgentStatusResponse] = []
+        review_status = None
+        shipment_summary = None
         if latest is not None:
             agent_statuses = [
                 AgentStatusResponse(
@@ -125,6 +127,34 @@ class MessageRouter:
                 for record in self.workflow.list_agent_executions(case.case_id)
                 if record.workflow_id == latest.workflow_id
             ]
+            reviews = self.database.list_human_reviews(
+                case.case_id,
+                latest.workflow_id,
+            )
+            if reviews:
+                review_status = reviews[0].status.value
+            shipment_record = next(
+                (
+                    record.output for record in self.workflow.list_agent_executions(case.case_id)
+                    if record.workflow_id == latest.workflow_id
+                    and record.agent_name == "shipment_guardian"
+                    and record.output is not None
+                ),
+                None,
+            )
+            if shipment_record is not None:
+                assessment = next(
+                    (
+                        finding.get("assessment_status")
+                        for finding in shipment_record.findings
+                        if finding.get("type") == "shipment_assessment"
+                    ),
+                    None,
+                )
+                shipment_summary = (
+                    assessment
+                    or shipment_record.summary[:300]
+                )
         return ChannelResponse(
             status=ChannelResponseStatus.STATUS,
             message="Shipment case status.",
@@ -133,6 +163,8 @@ class MessageRouter:
             case_status=case.status.value,
             workflow_id=latest.workflow_id if latest else None,
             workflow_status=latest.status.value if latest else None,
+            review_status=review_status,
+            shipment_summary=shipment_summary,
             agent_statuses=agent_statuses,
         )
 

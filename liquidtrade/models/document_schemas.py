@@ -31,6 +31,11 @@ class BaseDocumentData(BaseModel):
     hs_code: str | None = Field(default=None, pattern=r"^\d{2,10}$")
     quantity: Decimal | None = Field(default=None, gt=0)
     unit_of_measure: str | None = Field(default=None, max_length=50)
+    cargo_received_date: date | None = None
+    vessel_departure_date: date | None = None
+    vessel_arrival_date: date | None = None
+    customs_clearance_date: date | None = None
+    delivery_confirmation_date: date | None = None
 
 
 class CommercialInvoice(BaseDocumentData):

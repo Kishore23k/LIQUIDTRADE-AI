@@ -38,7 +38,13 @@ class DocumentAuditor(BaseAgent):
             )
 
         audit = AuditDocumentsOutput.model_validate(
-            context.invoke_tool("audit_document_consistency", {"documents": task.documents})
+            context.invoke_tool(
+                "audit_document_consistency",
+                {
+                    "documents": task.documents,
+                    "workflow_id": task.workflow_id,
+                },
+            )
         ).audit
         critical_checks = [check for check in audit.checks if check.severity == "critical"]
         warnings = [check.message for check in audit.checks if check.severity == "warning"]

@@ -148,7 +148,11 @@ def register_document_processing_tool(
         input_model=ProcessDocumentsInput,
         output_model=ProcessDocumentsOutput,
         handler=lambda payload: ProcessDocumentsOutput(
-            extractions=document_intelligence.process_documents(payload.documents)
+            extractions=document_intelligence.process_documents(
+                payload.documents,
+                persist=False if payload.workflow_id is not None else True,
+                workflow_id=payload.workflow_id,
+            )
         ),
         timeout_seconds=30.0,
     )
@@ -167,14 +171,34 @@ def register_document_audit_tool(
         return
 
     def audit_documents(payload: AuditDocumentsInput) -> AuditDocumentsOutput:
-        extractions = []
-        for document in payload.documents:
-            latest = document_intelligence.database.get_latest_document_extraction(
-                document.document_id
+        extractions: list = []
+        if payload.workflow_id is not None:
+            snapshot = document_intelligence.database.list_workflow_document_extractions(
+                payload.workflow_id
             )
-            extractions.append(
-                latest if latest is not None else document_intelligence.process_document(document)
-            )
+            snapshot_by_document = {
+                extraction.source_document_id: extraction
+                for extraction in snapshot
+            }
+            for document in payload.documents:
+                extraction = snapshot_by_document.get(document.document_id)
+                if extraction is None:
+                    raise RuntimeError(
+                        "Missing workflow snapshot extraction for document "
+                        f"{document.document_id}; audit will not re-extract"
+                    )
+                extractions.append(extraction)
+        else:
+            for document in payload.documents:
+                latest = document_intelligence.database.get_latest_document_extraction(
+                    document.document_id
+                )
+                if latest is None:
+                    raise RuntimeError(
+                        "No persisted extraction is available for document "
+                        f"{document.document_id}; audit will not re-extract"
+                    )
+                extractions.append(latest)
         audit = audit_document_consistency(extractions, required_document_types=())
         rule_findings = RuleEngine().evaluate(
             document_intelligence.database.list_validation_rules(), extractions
@@ -216,4 +240,38 @@ def create_default_tool_registry(
     if document_intelligence is not None:
         register_document_processing_tool(registry, document_intelligence)
         register_document_audit_tool(registry, document_intelligence)
+        from liquidtrade.tools.agent_tools import (
+            ShipmentEventsInput,
+            ShipmentEventsOutput,
+        )
+        registry.register(
+            name="persist_shipment_events",
+            description="Persist evidence-linked shipment chronology events for one workflow.",
+            input_model=ShipmentEventsInput,
+            output_model=ShipmentEventsOutput,
+            handler=lambda payload: ShipmentEventsOutput(
+                events=[
+                    document_intelligence.database.save_shipment_event(event)
+                    for event in payload.events
+                ]
+            ),
+            timeout_seconds=5.0,
+        )
+        from liquidtrade.tools.agent_tools import (
+            CaseExtractionsInput,
+            CaseExtractionsOutput,
+        )
+        registry.register(
+            name="case_extractions",
+            description="Read persisted extractions for the current workflow snapshot.",
+            input_model=CaseExtractionsInput,
+            output_model=CaseExtractionsOutput,
+            handler=lambda payload: CaseExtractionsOutput(
+                extractions=document_intelligence.database.list_workflow_document_extractions(
+                    payload.workflow_id,
+                    payload.case_id,
+                )
+            ),
+            timeout_seconds=5.0,
+        )
     return registry

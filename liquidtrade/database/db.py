@@ -27,6 +27,18 @@ from liquidtrade.models.identity import (
     UserAccount,
 )
 from liquidtrade.models.validation_rule import ValidationRule
+from liquidtrade.models.shipment import (
+    ShipmentChronologyEvent,
+    ShipmentDatePrecision,
+    ShipmentEventCertainty,
+    ShipmentEventType,
+)
+from liquidtrade.models.review import (
+    HumanReviewCorrection,
+    HumanReviewDecision,
+    HumanReviewRecord,
+    HumanReviewStatus,
+)
 
 
 class Database:
@@ -162,6 +174,31 @@ class Database:
                     ON document_extractions(document_id, extracted_at);
                 CREATE INDEX IF NOT EXISTS idx_document_extractions_case_id
                     ON document_extractions(case_id, extracted_at);
+                CREATE TABLE IF NOT EXISTS workflow_documents (
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    document_id TEXT NOT NULL REFERENCES documents(document_id),
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (workflow_id, document_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_workflow_documents_document
+                    ON workflow_documents(document_id);
+                CREATE INDEX IF NOT EXISTS idx_workflow_documents_workflow
+                    ON workflow_documents(workflow_id, linked_at);
+                CREATE TABLE IF NOT EXISTS workflow_document_extractions (
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    extraction_id TEXT NOT NULL
+                        REFERENCES document_extractions(extraction_id) ON DELETE CASCADE,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    document_id TEXT NOT NULL REFERENCES documents(document_id),
+                    linked_at TEXT NOT NULL,
+                    PRIMARY KEY (workflow_id, extraction_id),
+                    UNIQUE (workflow_id, document_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_workflow_extractions_workflow
+                    ON workflow_document_extractions(workflow_id, linked_at);
                 CREATE TABLE IF NOT EXISTS evidence_fields (
                     evidence_id TEXT PRIMARY KEY,
                     extraction_id TEXT NOT NULL
@@ -230,6 +267,72 @@ class Database:
                     review_note TEXT,
                     reviewed_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS shipment_events (
+                    event_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    event_type TEXT NOT NULL,
+                    event_date TEXT NOT NULL,
+                    date_precision TEXT NOT NULL,
+                    certainty TEXT NOT NULL,
+                    source_document_id TEXT NOT NULL REFERENCES documents(document_id),
+                    evidence_id TEXT NOT NULL REFERENCES evidence_fields(evidence_id),
+                    source_filename TEXT NOT NULL,
+                    source_page INTEGER,
+                    original_source_text TEXT NOT NULL,
+                    assessment_explanation TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_shipment_event_snapshot
+                    ON shipment_events(workflow_id, event_id);
+                CREATE INDEX IF NOT EXISTS idx_shipment_events_workflow
+                    ON shipment_events(workflow_id, event_date);
+                CREATE TABLE IF NOT EXISTS human_reviews (
+                    review_id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    status TEXT NOT NULL
+                        CHECK (status IN ('pending_review', 'in_review', 'approved',
+                            'rejected', 'escalated')),
+                    reviewer_identity TEXT,
+                    decision TEXT CHECK (
+                        decision IS NULL OR decision IN ('approve', 'reject', 'escalate')
+                    ),
+                    comments TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    decision_at TEXT,
+                    CONSTRAINT chk_human_review_status_decision CHECK (
+                        (status IN ('pending_review', 'in_review') AND decision IS NULL)
+                        OR (status = 'approved' AND decision = 'approve')
+                        OR (status = 'rejected' AND decision = 'reject')
+                        OR (status = 'escalated' AND decision = 'escalate')
+                    )
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_active_human_review
+                    ON human_reviews(workflow_id)
+                    WHERE status IN ('pending_review', 'in_review');
+                CREATE INDEX IF NOT EXISTS idx_human_reviews_workflow
+                    ON human_reviews(workflow_id, created_at);
+                CREATE TABLE IF NOT EXISTS human_review_corrections (
+                    correction_id TEXT PRIMARY KEY,
+                    review_id TEXT NOT NULL
+                        REFERENCES human_reviews(review_id) ON DELETE CASCADE,
+                    case_id TEXT NOT NULL REFERENCES shipment_cases(case_id),
+                    workflow_id TEXT NOT NULL
+                        REFERENCES workflow_executions(workflow_id) ON DELETE CASCADE,
+                    reviewer_identity TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    original_value TEXT NOT NULL,
+                    corrected_value TEXT NOT NULL,
+                    evidence_id TEXT,
+                    comments TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_human_review_corrections_review
+                    ON human_review_corrections(review_id, created_at);
                 CREATE TABLE IF NOT EXISTS validation_rules (
                     rule_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -891,6 +994,265 @@ class Database:
             )
         return execution
 
+    def create_human_review(self, review: HumanReviewRecord) -> HumanReviewRecord:
+        with self._session() as connection:
+            workflow = connection.execute(
+                "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                (review.workflow_id,),
+            ).fetchone()
+            if workflow is None:
+                raise ValueError(f"Workflow not found: {review.workflow_id}")
+            if workflow["case_id"] != review.case_id:
+                raise ValueError("Workflow case does not match review case")
+            connection.execute(
+                """
+                INSERT INTO human_reviews (
+                    review_id, case_id, workflow_id, status, reviewer_identity,
+                    decision, comments, created_at, updated_at, decision_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review.review_id, review.case_id, review.workflow_id,
+                    review.status.value, review.reviewer_identity,
+                    review.decision.value if review.decision else None,
+                    review.comments, review.created_at.isoformat(),
+                    review.updated_at.isoformat(),
+                    review.decision_at.isoformat() if review.decision_at else None,
+                ),
+            )
+        return review
+
+    def update_human_review(self, review: HumanReviewRecord) -> HumanReviewRecord:
+        with self._session() as connection:
+            existing = connection.execute(
+                """
+                SELECT status FROM human_reviews
+                WHERE review_id=? AND case_id=? AND workflow_id=?
+                """,
+                (review.review_id, review.case_id, review.workflow_id),
+            ).fetchone()
+            if existing is None:
+                raise ValueError(f"Human review not found: {review.review_id}")
+            if existing["status"] in {"approved", "rejected", "escalated"}:
+                raise ValueError("Terminal human review decisions are immutable")
+            cursor = connection.execute(
+                """
+                UPDATE human_reviews SET status=?, reviewer_identity=?,
+                    decision=?, comments=?, updated_at=?, decision_at=?
+                WHERE review_id=? AND case_id=? AND workflow_id=?
+                """,
+                (
+                    review.status.value, review.reviewer_identity,
+                    review.decision.value if review.decision else None,
+                    review.comments, review.updated_at.isoformat(),
+                    review.decision_at.isoformat() if review.decision_at else None,
+                    review.review_id, review.case_id, review.workflow_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"Human review not found: {review.review_id}")
+        return review
+
+    def transition_human_review(
+        self,
+        review_id: str,
+        case_id: str,
+        workflow_id: str,
+        status: HumanReviewStatus,
+        reviewer_identity: str,
+        decision: HumanReviewDecision,
+        comments: str | None,
+        decision_at: datetime,
+    ) -> HumanReviewRecord:
+        with self._session() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE human_reviews
+                SET status=?, reviewer_identity=?, decision=?,
+                    comments=?, updated_at=?, decision_at=?
+                WHERE review_id=? AND case_id=? AND workflow_id=?
+                    AND status IN ('pending_review', 'in_review')
+                """,
+                (
+                    status.value,
+                    reviewer_identity,
+                    decision.value,
+                    comments,
+                    decision_at.isoformat(),
+                    decision_at.isoformat(),
+                    review_id,
+                    case_id,
+                    workflow_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(
+                    "Human review is already decided or no longer active"
+                )
+            row = connection.execute(
+                "SELECT * FROM human_reviews WHERE review_id=?",
+                (review_id,),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Human review disappeared after decision")
+        return self._human_review_from_row(row)
+
+    def get_human_review(self, review_id: str) -> HumanReviewRecord | None:
+        with self._session() as connection:
+            row = connection.execute(
+                "SELECT * FROM human_reviews WHERE review_id=?", (review_id,)
+            ).fetchone()
+        return self._human_review_from_row(row) if row else None
+
+    def list_human_reviews(
+        self, case_id: str, workflow_id: str | None = None
+    ) -> list[HumanReviewRecord]:
+        with self._session() as connection:
+            if workflow_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM human_reviews WHERE case_id=? ORDER BY created_at DESC",
+                    (case_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM human_reviews WHERE case_id=? AND workflow_id=? ORDER BY created_at DESC",
+                    (case_id, workflow_id),
+                ).fetchall()
+        return [self._human_review_from_row(row) for row in rows]
+
+    def create_human_review_correction(
+        self, correction: HumanReviewCorrection
+    ) -> HumanReviewCorrection:
+        with self._session() as connection:
+            connection.execute(
+                """
+                INSERT INTO human_review_corrections (
+                    correction_id, review_id, case_id, workflow_id,
+                    reviewer_identity, field_name, original_value,
+                    corrected_value, evidence_id, comments, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    correction.correction_id, correction.review_id,
+                    correction.case_id, correction.workflow_id,
+                    correction.reviewer_identity, correction.field_name,
+                    correction.original_value, correction.corrected_value,
+                    correction.evidence_id, correction.comments,
+                    correction.created_at.isoformat(),
+                ),
+            )
+        return correction
+
+    def list_human_review_corrections(
+        self, review_id: str
+    ) -> list[HumanReviewCorrection]:
+        with self._session() as connection:
+            rows = connection.execute(
+                "SELECT * FROM human_review_corrections WHERE review_id=? ORDER BY created_at",
+                (review_id,),
+            ).fetchall()
+        return [
+            HumanReviewCorrection(
+                correction_id=row["correction_id"],
+                review_id=row["review_id"],
+                case_id=row["case_id"],
+                workflow_id=row["workflow_id"],
+                reviewer_identity=row["reviewer_identity"],
+                field_name=row["field_name"],
+                original_value=row["original_value"],
+                corrected_value=row["corrected_value"],
+                evidence_id=row["evidence_id"],
+                comments=row["comments"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def _human_review_from_row(row: sqlite3.Row) -> HumanReviewRecord:
+        return HumanReviewRecord(
+            review_id=row["review_id"],
+            case_id=row["case_id"],
+            workflow_id=row["workflow_id"],
+            status=HumanReviewStatus(row["status"]),
+            reviewer_identity=row["reviewer_identity"],
+            decision=HumanReviewDecision(row["decision"]) if row["decision"] else None,
+            comments=row["comments"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+            decision_at=datetime.fromisoformat(row["decision_at"]) if row["decision_at"] else None,
+        )
+
+    def claim_unlinked_workflow_documents(
+        self,
+        workflow_id: str,
+        case_id: str,
+        document_ids: list[str] | None = None,
+    ) -> list[DocumentRecord]:
+        """Claim an immutable document snapshot for a workflow."""
+        with self._session() as connection:
+            workflow = connection.execute(
+                "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                (workflow_id,),
+            ).fetchone()
+            if workflow is None:
+                raise ValueError(f"Workflow not found: {workflow_id}")
+            if workflow["case_id"] != case_id:
+                raise ValueError("Workflow does not belong to the requested case")
+
+            if document_ids is None:
+                rows = connection.execute(
+                    """
+                    SELECT d.*
+                    FROM documents d
+                    WHERE d.case_id = ?
+                      AND d.is_active = 1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM workflow_documents wd
+                          WHERE wd.document_id = d.document_id
+                      )
+                    ORDER BY d.uploaded_at DESC, d.document_id DESC
+                    """,
+                    (case_id,),
+                ).fetchall()
+            else:
+                unique_ids = list(dict.fromkeys(document_ids))
+                if not unique_ids:
+                    return []
+                placeholders = ",".join("?" for _ in unique_ids)
+                rows = connection.execute(
+                    f"""
+                    SELECT d.*
+                    FROM documents d
+                    WHERE d.case_id = ?
+                      AND d.document_id IN ({placeholders})
+                      AND d.is_active = 1
+                    ORDER BY d.uploaded_at DESC, d.document_id DESC
+                    """,
+                    [case_id, *unique_ids],
+                ).fetchall()
+                found_ids = {row["document_id"] for row in rows}
+                missing_ids = set(unique_ids) - found_ids
+                if missing_ids:
+                    raise ValueError(
+                        "Selected active documents not found for this case: "
+                        f"{sorted(missing_ids)}"
+                    )
+
+            linked_at = datetime.now(timezone.utc).isoformat()
+            documents = [self._document_from_row(row) for row in rows]
+            for document in documents:
+                connection.execute(
+                    """
+                    INSERT INTO workflow_documents (
+                        workflow_id, document_id, case_id, linked_at
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(workflow_id, document_id) DO NOTHING
+                    """,
+                    (workflow_id, document.document_id, case_id, linked_at),
+                )
+        return documents
+
     def finish_workflow_execution(
         self,
         workflow_id: str,
@@ -1181,6 +1543,131 @@ class Database:
             for row in rows
         }
 
+    def save_shipment_event(
+        self,
+        event: ShipmentChronologyEvent,
+    ) -> ShipmentChronologyEvent:
+        with self._session() as connection:
+            workflow = connection.execute(
+                "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                (event.workflow_id,),
+            ).fetchone()
+            if workflow is None:
+                raise ValueError(f"Workflow not found: {event.workflow_id}")
+            if workflow["case_id"] != event.case_id:
+                raise ValueError("Workflow case does not match shipment event case")
+            evidence = connection.execute(
+                """
+                SELECT ef.evidence_id
+                FROM evidence_fields ef
+                JOIN workflow_document_extractions wde
+                    ON wde.extraction_id = ef.extraction_id
+                WHERE ef.evidence_id = ?
+                  AND ef.source_document_id = ?
+                  AND wde.workflow_id = ?
+                  AND wde.case_id = ?
+                """,
+                (
+                    event.evidence_id,
+                    event.source_document_id,
+                    event.workflow_id,
+                    event.case_id,
+                ),
+            ).fetchone()
+            if evidence is None:
+                raise ValueError(
+                    "Shipment event evidence does not belong to this workflow snapshot"
+                )
+            existing = connection.execute(
+                """
+                SELECT * FROM shipment_events
+                WHERE workflow_id = ? AND evidence_id = ? AND event_type = ?
+                """,
+                (event.workflow_id, event.evidence_id, event.event_type.value),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["case_id"] != event.case_id
+                    or existing["source_document_id"] != event.source_document_id
+                    or existing["event_date"] != event.event_date
+                    or existing["certainty"] != event.certainty.value
+                    or existing["date_precision"] != event.date_precision.value
+                ):
+                    raise ValueError(
+                        "Identical shipment event evidence conflicts with existing history"
+                    )
+                return event.model_copy(update={"event_id": existing["event_id"]})
+            connection.execute(
+                """
+                INSERT INTO shipment_events (
+                    event_id, case_id, workflow_id, event_type,
+                    event_date, date_precision, certainty,
+                    source_document_id, evidence_id, source_filename,
+                    source_page, original_source_text,
+                    assessment_explanation, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.event_id,
+                    event.case_id,
+                    event.workflow_id,
+                    event.event_type.value,
+                    event.event_date,
+                    event.date_precision.value,
+                    event.certainty.value,
+                    event.source_document_id,
+                    event.evidence_id,
+                    event.source_filename,
+                    event.source_page,
+                    event.original_source_text,
+                    event.assessment_explanation,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        return event
+
+    def list_workflow_shipment_events(
+        self,
+        workflow_id: str,
+        case_id: str | None = None,
+    ) -> list[ShipmentChronologyEvent]:
+        with self._session() as connection:
+            if case_id is not None:
+                workflow = connection.execute(
+                    "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                    (workflow_id,),
+                ).fetchone()
+                if workflow is None:
+                    raise ValueError(f"Workflow not found: {workflow_id}")
+                if workflow["case_id"] != case_id:
+                    raise ValueError("Workflow does not belong to the requested case")
+            rows = connection.execute(
+                """
+                SELECT * FROM shipment_events
+                WHERE workflow_id = ?
+                ORDER BY event_date, event_type, event_id
+                """,
+                (workflow_id,),
+            ).fetchall()
+        return [
+            ShipmentChronologyEvent(
+                event_id=row["event_id"],
+                case_id=row["case_id"],
+                workflow_id=row["workflow_id"],
+                event_type=ShipmentEventType(row["event_type"]),
+                event_date=row["event_date"],
+                date_precision=ShipmentDatePrecision(row["date_precision"]),
+                certainty=ShipmentEventCertainty(row["certainty"]),
+                source_document_id=row["source_document_id"],
+                evidence_id=row["evidence_id"],
+                source_filename=row["source_filename"],
+                source_page=row["source_page"],
+                original_source_text=row["original_source_text"],
+                assessment_explanation=row["assessment_explanation"],
+            )
+            for row in rows
+        ]
+
     def save_document_extraction(
         self, extraction: DocumentExtractionResult
     ) -> DocumentExtractionResult:
@@ -1237,6 +1724,10 @@ class Database:
                     raise ValueError(
                         "Evidence source does not match the extracted document"
                     )
+                if evidence.source_filename != source["original_filename"]:
+                    raise ValueError(
+                        "Evidence filename does not match the extracted document"
+                    )
                 connection.execute(
                     """
                     INSERT INTO evidence_fields (
@@ -1284,6 +1775,93 @@ class Database:
             ).fetchone()
             return self._extraction_from_row(connection, row) if row else None
 
+    def link_workflow_extraction(
+        self,
+        workflow_id: str,
+        extraction: DocumentExtractionResult,
+    ) -> None:
+        with self._session() as connection:
+            workflow = connection.execute(
+                "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                (workflow_id,),
+            ).fetchone()
+            if workflow is None:
+                raise ValueError(f"Workflow not found: {workflow_id}")
+            if workflow["case_id"] != extraction.case_id:
+                raise ValueError("Workflow case does not match extraction case")
+
+            document = connection.execute(
+                "SELECT case_id, original_filename FROM documents WHERE document_id = ?",
+                (extraction.source_document_id,),
+            ).fetchone()
+            if document is None:
+                raise ValueError(
+                    f"Source document not found: {extraction.source_document_id}"
+                )
+            if document["case_id"] != extraction.case_id:
+                raise ValueError("Extraction document does not match extraction case")
+            if document["original_filename"] != extraction.source_filename:
+                raise ValueError("Extraction filename does not match source document")
+
+            for evidence in extraction.evidence_fields:
+                if evidence.source_document_id != extraction.source_document_id:
+                    raise ValueError(
+                        "Evidence source does not match the extracted document"
+                    )
+
+            selected = connection.execute(
+                """
+                SELECT 1 FROM workflow_documents
+                WHERE workflow_id = ? AND document_id = ? AND case_id = ?
+                """,
+                (
+                    workflow_id,
+                    extraction.source_document_id,
+                    extraction.case_id,
+                ),
+            ).fetchone()
+            if selected is None:
+                raise ValueError(
+                    "Extraction document was not selected for this workflow snapshot"
+                )
+
+            existing = connection.execute(
+                """
+                SELECT extraction_id, case_id, document_id
+                FROM workflow_document_extractions
+                WHERE workflow_id = ? AND document_id = ?
+                """,
+                (workflow_id, extraction.source_document_id),
+            ).fetchone()
+            if existing is not None:
+                if existing["extraction_id"] != extraction.extraction_id:
+                    raise ValueError(
+                        "Workflow document extraction association is immutable"
+                    )
+                if (
+                    existing["case_id"] != extraction.case_id
+                    or existing["document_id"] != extraction.source_document_id
+                ):
+                    raise ValueError(
+                        "Workflow extraction identity does not match its snapshot"
+                    )
+                return
+
+            connection.execute(
+                """
+                INSERT INTO workflow_document_extractions (
+                    workflow_id, extraction_id, case_id, document_id, linked_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    workflow_id,
+                    extraction.extraction_id,
+                    extraction.case_id,
+                    extraction.source_document_id,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
     def list_document_extractions(
         self, case_id: str
     ) -> list[DocumentExtractionResult]:
@@ -1295,6 +1873,34 @@ class Database:
                 ORDER BY extracted_at DESC, extraction_id DESC
                 """,
                 (case_id,),
+            ).fetchall()
+            return [self._extraction_from_row(connection, row) for row in rows]
+
+    def list_workflow_document_extractions(
+        self,
+        workflow_id: str,
+        case_id: str | None = None,
+    ) -> list[DocumentExtractionResult]:
+        with self._session() as connection:
+            if case_id is not None:
+                workflow = connection.execute(
+                    "SELECT case_id FROM workflow_executions WHERE workflow_id = ?",
+                    (workflow_id,),
+                ).fetchone()
+                if workflow is None:
+                    raise ValueError(f"Workflow not found: {workflow_id}")
+                if workflow["case_id"] != case_id:
+                    raise ValueError("Workflow does not belong to the requested case")
+            rows = connection.execute(
+                """
+                SELECT e.*
+                FROM document_extractions e
+                JOIN workflow_document_extractions w
+                    ON w.extraction_id = e.extraction_id
+                WHERE w.workflow_id = ?
+                ORDER BY e.extracted_at DESC, e.extraction_id DESC
+                """,
+                (workflow_id,),
             ).fetchall()
             return [self._extraction_from_row(connection, row) for row in rows]
 

@@ -1,4 +1,5 @@
 from decimal import Decimal
+from datetime import datetime, timezone
 
 import pymupdf
 import pytest
@@ -12,6 +13,8 @@ from liquidtrade.models import (
     PDFExtractionStatus,
     ShipmentCase,
     VerificationStatus,
+    WorkflowExecution,
+    WorkflowStatus,
 )
 from liquidtrade.orchestrator.workflow import WorkflowOrchestrator
 from liquidtrade.services.document_classifier import classify_document
@@ -395,3 +398,52 @@ def test_workflow_auditor_flags_cross_document_mismatches_with_evidence(tmp_path
     )
     assert resolved["status"] == "resolved"
     assert resolved["resolution_note"] == "Packing list replaced after review."
+
+
+def test_workflow_extraction_buffer_discard_prevents_late_repopulation(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Example Exporter")
+    document = workflow.register_document(
+        case.case_id,
+        "invoice.pdf",
+        make_pdf(
+            "COMMERCIAL INVOICE\nInvoice Number: INV-1\n"
+            "Invoice Date: 2026-11-30\nExporter: Example Exporter\n"
+            "Importer: UAE Buyer\nCurrency: USD\nTotal Invoice Value: USD 100"
+        ),
+    )
+    workflow_id = "workflow-under-test"
+    workflow.database.create_workflow_execution(
+        WorkflowExecution(
+            workflow_id=workflow_id,
+            case_id=case.case_id,
+            status=WorkflowStatus.RUNNING,
+            started_at=datetime.now(timezone.utc),
+        )
+    )
+    claimed = workflow.database.claim_unlinked_workflow_documents(
+        workflow_id,
+        case.case_id,
+        [document.document_id],
+    )
+    assert claimed == [document]
+
+    service = workflow.document_intelligence
+    service.start_extraction_lifecycle(workflow_id)
+    service.process_document(
+        document,
+        persist=False,
+        workflow_id=workflow_id,
+    )
+    service.discard_pending_extractions(workflow_id)
+    service.process_document(
+        document,
+        persist=False,
+        workflow_id=workflow_id,
+    )
+
+    assert service.flush_pending_extractions(workflow_id, [document]) == []
+    assert workflow.database.list_workflow_document_extractions(
+        workflow_id,
+        case.case_id,
+    ) == []

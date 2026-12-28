@@ -57,6 +57,10 @@ class TelegramAdapter(ChannelAdapter):
             lines.append(f"Case status: {response.case_status}")
         if response.workflow_status:
             lines.append(f"Workflow: {response.workflow_status}")
+        if response.review_status:
+            lines.append(f"Human review: {response.review_status}")
+        if response.shipment_summary:
+            lines.append(f"Shipment: {response.shipment_summary}")
         for item in response.agent_statuses:
             lines.append(f"{item.agent_name}: {item.status.value}")
         if response.errors:

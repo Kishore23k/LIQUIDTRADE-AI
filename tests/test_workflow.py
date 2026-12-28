@@ -1,4 +1,5 @@
 import pytest
+import pymupdf
 from pathlib import Path
 
 from liquidtrade.agents import AgentExecutionContext, BaseAgent, DocumentAuditor
@@ -28,13 +29,26 @@ def make_workflow(
     return workflow
 
 
+def make_pdf(text: str) -> bytes:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_textbox(pymupdf.Rect(40, 40, 550, 750), text, fontsize=11)
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
 def test_case_workflow_returns_results_and_persists_execution_history(tmp_path) -> None:
     workflow = make_workflow(tmp_path)
     case = workflow.create_case("Exporter", destination="UAE")
     document = workflow.register_document(
         case.case_id,
         "../invoice.pdf",
-        b"%PDF-1.7 placeholder PDF",
+        make_pdf(
+            "COMMERCIAL INVOICE\nInvoice Number: INV-1\n"
+            "Invoice Date: 2026-10-01\nExporter: Exporter\n"
+            "Importer: Buyer\nCurrency: USD\nTotal Invoice Value: 100"
+        ),
     )
 
     assert document.original_filename == "invoice.pdf"
@@ -54,11 +68,18 @@ def test_case_workflow_returns_results_and_persists_execution_history(tmp_path) 
     assert [result.status for result in execution.agent_results] == [
         AgentStatus.COMPLETED,
         AgentStatus.COMPLETED,
-        AgentStatus.NOT_IMPLEMENTED,
-        AgentStatus.NOT_IMPLEMENTED,
+        AgentStatus.COMPLETED,
+        AgentStatus.COMPLETED,
     ]
     assert execution.agent_results[0].findings[0]["document_count"] == 1
-    assert execution.agent_results[0].evidence_ids == [document.document_id]
+    assert document.document_id in execution.agent_results[0].evidence_ids
+    snapshot = workflow.database.list_workflow_document_extractions(
+        execution.workflow_id,
+        case.case_id,
+    )
+    assert [extraction.source_document_id for extraction in snapshot] == [
+        document.document_id
+    ]
 
     history = workflow.list_agent_executions(case.case_id)
     assert [record.agent_name for record in history] == [
@@ -99,8 +120,8 @@ def test_individual_agent_failure_does_not_stop_later_agents(tmp_path) -> None:
     assert execution.status is WorkflowStatus.PARTIAL_FAILURE
     assert execution.agent_results[1].status is AgentStatus.FAILED
     assert execution.agent_results[1].errors == ["controlled auditor failure"]
-    assert execution.agent_results[2].status is AgentStatus.NOT_IMPLEMENTED
-    assert execution.agent_results[3].status is AgentStatus.NOT_IMPLEMENTED
+    assert execution.agent_results[2].status is AgentStatus.COMPLETED
+    assert execution.agent_results[3].status is AgentStatus.COMPLETED
     assert len(workflow.list_agent_executions(case.case_id)) == 4
 
 
@@ -196,3 +217,32 @@ def test_replacement_document_becomes_active_and_preserves_history(tmp_path) -> 
             "another-invoice.pdf",
             b"%PDF-1.7 another",
         )
+
+
+def test_explicit_snapshot_excludes_documents_added_later(tmp_path) -> None:
+    workflow = make_workflow(tmp_path)
+    case = workflow.create_case("Exporter")
+    first = workflow.register_document(
+        case.case_id,
+        "invoice.pdf",
+        make_pdf("COMMERCIAL INVOICE\nInvoice Number: INV-1"),
+    )
+
+    execution = workflow.run_foundation_workflow(
+        case.case_id,
+        [first.document_id],
+    )
+
+    second = workflow.register_document(
+        case.case_id,
+        "packing.pdf",
+        make_pdf("PACKING LIST\nPacking List Number: PL-1"),
+    )
+    snapshot = workflow.database.list_workflow_document_extractions(
+        execution.workflow_id,
+        case.case_id,
+    )
+    assert {item.source_document_id for item in snapshot} == {first.document_id}
+    assert second.document_id not in {
+        item.source_document_id for item in snapshot
+    }
