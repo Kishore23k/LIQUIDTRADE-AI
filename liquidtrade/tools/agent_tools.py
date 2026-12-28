@@ -2,7 +2,11 @@
 
 from pydantic import BaseModel, Field
 
-from liquidtrade.models import DocumentExtractionResult, DocumentRecord
+from liquidtrade.models import (
+    DocumentExtractionResult,
+    DocumentRecord,
+    ShipmentChronologyEvent,
+)
 from liquidtrade.services.document_consistency import DocumentAuditResult
 
 
@@ -20,6 +24,7 @@ class DocumentManifestOutput(BaseModel):
 
 class ProcessDocumentsInput(BaseModel):
     documents: list[DocumentRecord] = Field(default_factory=list)
+    workflow_id: str | None = None
 
 
 class ProcessDocumentsOutput(BaseModel):
@@ -28,10 +33,30 @@ class ProcessDocumentsOutput(BaseModel):
 
 class AuditDocumentsInput(BaseModel):
     documents: list[DocumentRecord] = Field(default_factory=list)
+    workflow_id: str | None = None
 
 
 class AuditDocumentsOutput(BaseModel):
     audit: DocumentAuditResult
+
+
+class CaseExtractionsInput(BaseModel):
+    case_id: str = Field(min_length=1)
+    workflow_id: str = Field(min_length=1)
+
+
+class CaseExtractionsOutput(BaseModel):
+    extractions: list[DocumentExtractionResult] = Field(default_factory=list)
+
+
+class ShipmentEventsInput(BaseModel):
+    case_id: str = Field(min_length=1)
+    workflow_id: str = Field(min_length=1)
+    events: list[ShipmentChronologyEvent] = Field(default_factory=list)
+
+
+class ShipmentEventsOutput(BaseModel):
+    events: list[ShipmentChronologyEvent] = Field(default_factory=list)
 
 
 def build_document_manifest(

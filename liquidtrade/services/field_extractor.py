@@ -88,6 +88,11 @@ _PORT_LOADING = r"port\s+of\s+loading\s*[:#-]\s*" + _TEXT
 _PORT_DISCHARGE = r"port\s+of\s+discharge\s*[:#-]\s*" + _TEXT
 _VESSEL = r"vessel(?:\s+name)?\s*[:#-]\s*" + _TEXT
 _VOYAGE = r"voyage(?:\s+number|\s+no\.?)?\s*[:#-]\s*" + _TEXT
+_CARGO_RECEIVED = r"(?:cargo\s+received|goods\s+received)\s*(?:date)?\s*[:#-]?\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_VESSEL_DEPARTURE = r"(?:vessel\s+departure|departure\s+date|sailing\s+date|shipped\s+on\s+board)\s*[:#-]?\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_VESSEL_ARRIVAL = r"(?:vessel\s+arrival|arrival\s+date|eta|estimated\s+arrival)\s*[:#-]?\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_CUSTOMS_CLEARANCE = r"(?:customs\s+(?:export|import)\s+clearance|customs\s+clearance)\s*(?:date)?\s*[:#-]?\s*(?P<value>\d{4}-\d{2}-\d{2})"
+_DELIVERY = r"(?:delivery\s+(?:confirmation|date)|delivered\s+on)\s*[:#-]?\s*(?P<value>\d{4}-\d{2}-\d{2})"
 _COUNTRY_ORIGIN = r"country\s+of\s+origin\s*[:#-]\s*" + _TEXT
 _POLICY = r"policy(?:\s+number|\s+no\.?)\s*[:#-]\s*" + _TEXT
 _INSURED = r"insured(?:\s+name)?\s*[:#-]\s*" + _TEXT
@@ -154,6 +159,11 @@ FIELD_RULES: dict[DocumentType, tuple[FieldRule, ...]] = {
         _field("container_number", _CONTAINER),
         _field("vessel_name", _VESSEL, required=True),
         _field("voyage_number", _VOYAGE),
+        _field("cargo_received_date", _CARGO_RECEIVED),
+        _field("vessel_departure_date", _VESSEL_DEPARTURE),
+        _field("vessel_arrival_date", _VESSEL_ARRIVAL),
+        _field("customs_clearance_date", _CUSTOMS_CLEARANCE),
+        _field("delivery_confirmation_date", _DELIVERY),
         _field("shipment_date", _SHIPMENT_DATE),
     ),
     DocumentType.CERTIFICATE_OF_ORIGIN: (
@@ -274,9 +284,18 @@ def _collect_matches(
             for match in rule.pattern.finditer(block.text):
                 raw_value = match.group("value").strip()
                 if raw_value:
+                    display_value = raw_value
+                    if rule.field_name == "vessel_arrival_date":
+                        line_start = block.text.rfind("\n", 0, match.start()) + 1
+                        line_end = block.text.find("\n", match.start())
+                        if line_end < 0:
+                            line_end = len(block.text)
+                        matched_line = block.text[line_start:line_end].lower()
+                        if "eta" in matched_line or "estimated" in matched_line:
+                            display_value = f"ETA: {raw_value}"
                     matches.append(
                         (
-                            raw_value,
+                            display_value,
                             _normalize_value(rule.field_name, raw_value),
                             block.page_number,
                             block.bounding_box,
@@ -336,6 +355,11 @@ def _schema_value(field_name: str, value: str) -> object:
         "expiry_date",
         "latest_shipment_date",
         "shipment_date",
+        "cargo_received_date",
+        "vessel_departure_date",
+        "vessel_arrival_date",
+        "customs_clearance_date",
+        "delivery_confirmation_date",
     }:
         return date.fromisoformat(value)
     if field_name == "required_documents":

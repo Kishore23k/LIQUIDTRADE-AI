@@ -48,5 +48,7 @@ class ChannelResponse(BaseModel):
     case_status: str | None = None
     workflow_id: str | None = None
     workflow_status: str | None = None
+    review_status: str | None = None
+    shipment_summary: str | None = None
     agent_statuses: list[AgentStatusResponse] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

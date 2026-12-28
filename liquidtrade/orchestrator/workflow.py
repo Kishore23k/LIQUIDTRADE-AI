@@ -76,6 +76,24 @@ class WorkflowOrchestrator:
             )
         if "audit_document_consistency" not in self.tool_registry.tool_names:
             register_document_audit_tool(self.tool_registry, self.document_intelligence)
+        if "case_extractions" not in self.tool_registry.tool_names:
+            from liquidtrade.tools.agent_tools import (
+                CaseExtractionsInput,
+                CaseExtractionsOutput,
+            )
+            self.tool_registry.register(
+                name="case_extractions",
+                description="Read persisted extractions for the current workflow snapshot.",
+                input_model=CaseExtractionsInput,
+                output_model=CaseExtractionsOutput,
+                handler=lambda payload: CaseExtractionsOutput(
+                    extractions=self.database.list_workflow_document_extractions(
+                        payload.workflow_id,
+                        payload.case_id,
+                    )
+                ),
+                timeout_seconds=5.0,
+            )
         self.max_agent_retries = max_agent_retries
         self.agents = [
             IntakeAgent(self.tool_registry),
@@ -231,7 +249,11 @@ class WorkflowOrchestrator:
             raise RuntimeError(f"Shipment case disappeared after status update: {case_id}")
         return case
 
-    def run_foundation_workflow(self, case_id: str) -> WorkflowExecution:
+    def run_foundation_workflow(
+        self,
+        case_id: str,
+        document_ids: list[str] | None = None,
+    ) -> WorkflowExecution:
         case = self.database.get_case(case_id)
         if case is None:
             raise ValueError(f"Shipment case not found: {case_id}")
@@ -245,9 +267,17 @@ class WorkflowOrchestrator:
         )
         self.database.create_workflow_execution(workflow)
         results: list[AgentResult] = []
-        documents = self.list_documents(case_id)
+        intake_flushed = False
 
         try:
+            documents = self.database.claim_unlinked_workflow_documents(
+                workflow.workflow_id,
+                case_id,
+                document_ids,
+            )
+            self.document_intelligence.start_extraction_lifecycle(
+                workflow.workflow_id
+            )
             tasks = self._create_tasks(workflow.workflow_id, case, documents)
             agents_by_name = {agent.name: agent for agent in self.agents}
             for task in tasks:
@@ -269,6 +299,21 @@ class WorkflowOrchestrator:
                     }
                 )
                 result = self._execute_task(agent, task_with_results)
+                if task.agent_name == "intake":
+                    if result.status is AgentStatus.COMPLETED:
+                        flushed = self.document_intelligence.flush_pending_extractions(
+                            workflow.workflow_id,
+                            documents,
+                        )
+                        if len(flushed) != len(documents):
+                            raise RuntimeError(
+                                "Intake did not produce all workflow snapshot extractions"
+                            )
+                        intake_flushed = True
+                    else:
+                        self.document_intelligence.discard_pending_extractions(
+                            workflow.workflow_id
+                        )
                 results.append(result)
 
             final_status = (
@@ -279,6 +324,10 @@ class WorkflowOrchestrator:
                 )
                 else WorkflowStatus.COMPLETED
             )
+            if not intake_flushed:
+                self.document_intelligence.discard_pending_extractions(
+                    workflow.workflow_id
+                )
             finished_at = datetime.now(timezone.utc)
             if not self.database.finish_workflow_execution(
                 workflow.workflow_id, final_status, finished_at
@@ -292,6 +341,9 @@ class WorkflowOrchestrator:
                 }
             )
         except Exception as exc:
+            self.document_intelligence.discard_pending_extractions(
+                workflow.workflow_id
+            )
             logger.exception(
                 "Workflow %s failed while coordinating case %s",
                 workflow.workflow_id,

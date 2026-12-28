@@ -14,6 +14,52 @@ class ShipmentStatus(StrEnum):
     COMPLETED = "completed"
 
 
+class ShipmentEventType(StrEnum):
+    COMMERCIAL_INVOICE_ISSUE = "commercial_invoice_issue"
+    PACKING_LIST_ISSUE = "packing_list_issue"
+    BILL_OF_LADING_ISSUE = "bill_of_lading_issue"
+    CARGO_RECEIVED = "cargo_received"
+    VESSEL_DEPARTURE = "vessel_departure"
+    VESSEL_ARRIVAL = "vessel_arrival"
+    CUSTOMS_CLEARANCE = "customs_clearance"
+    DELIVERY_CONFIRMATION = "delivery_confirmation"
+
+
+class ShipmentEventCertainty(StrEnum):
+    CONFIRMED_DOCUMENTARY = "confirmed_documentary"
+    ESTIMATED = "estimated"
+    SIMULATED = "simulated"
+    UNVERIFIED = "unverified"
+    CONFLICTING = "conflicting"
+
+
+class ShipmentDatePrecision(StrEnum):
+    DATE = "date"
+    TIMESTAMP = "timestamp"
+
+
+class ShipmentAssessmentStatus(StrEnum):
+    DOCUMENTARY_PROGRESS_SUPPORTED = "DOCUMENTARY_PROGRESS_SUPPORTED"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    INSUFFICIENT_INFORMATION = "INSUFFICIENT_INFORMATION"
+
+
+class ShipmentChronologyEvent(BaseModel):
+    event_id: str = Field(default_factory=lambda: str(uuid4()))
+    case_id: str
+    workflow_id: str
+    event_type: ShipmentEventType
+    event_date: str
+    date_precision: ShipmentDatePrecision
+    certainty: ShipmentEventCertainty
+    source_document_id: str
+    evidence_id: str
+    source_filename: str
+    source_page: int | None = Field(default=None, ge=1)
+    original_source_text: str = Field(min_length=1)
+    assessment_explanation: str = Field(min_length=1)
+
+
 class ShipmentCase(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 

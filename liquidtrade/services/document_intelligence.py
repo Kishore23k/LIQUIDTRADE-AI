@@ -2,6 +2,7 @@
 
 import logging
 from pathlib import Path
+from threading import RLock
 
 import pymupdf
 
@@ -26,14 +27,41 @@ class DocumentIntelligenceService:
     def __init__(self, database: Database, ocr_adapter: OCRAdapter | None = None) -> None:
         self.database = database
         self.ocr_adapter = ocr_adapter
+        self._lock = RLock()
+        self._workflow_lifecycle: dict[str, dict[str, object]] = {}
 
     def process_document(
-        self, document: DocumentRecord
+        self,
+        document: DocumentRecord,
+        *,
+        persist: bool = True,
+        workflow_id: str | None = None,
     ) -> DocumentExtractionResult:
         pdf_result = self._extract_document(document)
         classification = classify_document(pdf_result.pages)
         result = extract_document_fields(document, pdf_result, classification)
-        self.database.save_document_extraction(result)
+        self._validate_extraction_identity(document, result)
+
+        if workflow_id is not None and not persist:
+            with self._lock:
+                lifecycle = self._workflow_lifecycle.setdefault(
+                    workflow_id, {"state": "active", "pending": {}}
+                )
+                if lifecycle["state"] != "active":
+                    logger.info(
+                        "Discarded extraction for workflow %s and document %s",
+                        workflow_id,
+                        document.document_id,
+                    )
+                    return result
+                pending = lifecycle["pending"]
+                if not isinstance(pending, dict):
+                    raise RuntimeError("Invalid workflow extraction lifecycle")
+                pending[document.document_id] = result
+        else:
+            saved = self.database.save_document_extraction(result)
+            if workflow_id is not None:
+                self.database.link_workflow_extraction(workflow_id, saved)
         logger.info(
             "Processed document %s for case %s with status %s",
             document.document_id,
@@ -43,9 +71,92 @@ class DocumentIntelligenceService:
         return result
 
     def process_documents(
-        self, documents: list[DocumentRecord]
+        self,
+        documents: list[DocumentRecord],
+        *,
+        persist: bool = True,
+        workflow_id: str | None = None,
     ) -> list[DocumentExtractionResult]:
-        return [self.process_document(document) for document in documents]
+        return [
+            self.process_document(
+                document,
+                persist=persist,
+                workflow_id=workflow_id,
+            )
+            for document in documents
+        ]
+
+    def start_extraction_lifecycle(self, workflow_id: str) -> None:
+        with self._lock:
+            lifecycle = self._workflow_lifecycle.get(workflow_id)
+            if lifecycle is not None and lifecycle["state"] != "discarded":
+                lifecycle["state"] = "active"
+                lifecycle["pending"] = {}
+                return
+            self._workflow_lifecycle[workflow_id] = {
+                "state": "active",
+                "pending": {},
+            }
+
+    start_workflow_extraction = start_extraction_lifecycle
+
+    def discard_pending_extractions(self, workflow_id: str) -> None:
+        with self._lock:
+            self._workflow_lifecycle[workflow_id] = {
+                "state": "discarded",
+                "pending": {},
+            }
+
+    discard_workflow_extractions = discard_pending_extractions
+    cleanup_pending_extractions = discard_pending_extractions
+    cleanup_workflow_extractions = discard_pending_extractions
+    close_extraction_lifecycle = discard_pending_extractions
+    close_pending_extractions = discard_pending_extractions
+
+    def flush_pending_extractions(
+        self,
+        workflow_id: str,
+        documents: list[DocumentRecord],
+    ) -> list[DocumentExtractionResult]:
+        with self._lock:
+            lifecycle = self._workflow_lifecycle.get(workflow_id)
+            if lifecycle is None or lifecycle["state"] != "active":
+                return []
+            pending = lifecycle["pending"]
+            if not isinstance(pending, dict):
+                raise RuntimeError("Invalid workflow extraction lifecycle")
+
+            flushed: list[DocumentExtractionResult] = []
+            selected_ids = {document.document_id for document in documents}
+            for document in documents:
+                result = pending.pop(document.document_id, None)
+                if result is None:
+                    continue
+                self._validate_extraction_identity(document, result)
+                saved = self.database.save_document_extraction(result)
+                self.database.link_workflow_extraction(workflow_id, saved)
+                flushed.append(saved)
+
+            lifecycle["pending"] = {}
+            lifecycle["state"] = "flushed"
+            return flushed
+
+    @staticmethod
+    def _validate_extraction_identity(
+        document: DocumentRecord,
+        result: DocumentExtractionResult,
+    ) -> None:
+        if result.case_id != document.case_id:
+            raise ValueError("Extraction case does not match source document")
+        if result.source_document_id != document.document_id:
+            raise ValueError("Extraction document does not match source document")
+        if result.source_filename != document.original_filename:
+            raise ValueError("Extraction filename does not match source document")
+        for evidence in result.evidence_fields:
+            if evidence.source_document_id != document.document_id:
+                raise ValueError("Evidence source does not match the extracted document")
+            if evidence.source_filename != document.original_filename:
+                raise ValueError("Evidence filename does not match the extracted document")
 
     def _extract_document(self, document: DocumentRecord) -> PDFExtractionResult:
         source = Path(document.storage_path)

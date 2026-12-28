@@ -1,4 +1,4 @@
-"""Bounded agent interfaces and initial placeholders."""
+"""Bounded agent interfaces for the four-agent transaction workflow."""
 
 from liquidtrade.agents.base_agent import AgentExecutionContext, BaseAgent
 from liquidtrade.agents.document_auditor import DocumentAuditor

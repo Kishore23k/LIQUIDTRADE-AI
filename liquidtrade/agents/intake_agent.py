@@ -41,7 +41,11 @@ class IntakeAgent(BaseAgent):
         if "process_documents" in self.allowed_tools:
             processed = ProcessDocumentsOutput.model_validate(
                 context.invoke_tool(
-                    "process_documents", {"documents": task.documents}
+                    "process_documents",
+                    {
+                        "documents": task.documents,
+                        "workflow_id": task.workflow_id,
+                    },
                 )
             )
             extractions = processed.extractions
@@ -64,6 +68,7 @@ class IntakeAgent(BaseAgent):
             )
         evidence_ids = list(manifest.evidence_ids)
         errors: list[str] = []
+        failed_extractions: list[str] = []
         for extraction in extractions:
             findings.append(
                 {
@@ -80,14 +85,28 @@ class IntakeAgent(BaseAgent):
             )
             warnings.extend(extraction.warnings)
             errors.extend(extraction.errors)
+            if extraction.extraction_status.value == "failed":
+                failed_extractions.append(
+                    f"{extraction.source_filename}: {', '.join(extraction.errors) or 'PDF extraction failed'}"
+                )
 
+        status = (
+            AgentStatus.FAILED
+            if failed_extractions
+            else AgentStatus.COMPLETED
+        )
         return AgentResult(
             agent_name=self.name,
-            status=AgentStatus.COMPLETED,
+            status=status,
             case_id=task.case_id,
             summary=(
                 f"Recorded metadata for {manifest.document_count} document(s) and "
                 f"processed {len(extractions)} extraction result(s)."
+                if not failed_extractions
+                else (
+                    f"Recorded metadata for {manifest.document_count} document(s), but "
+                    f"{len(failed_extractions)} extraction(s) failed."
+                )
             ),
             findings=findings,
             evidence_ids=evidence_ids,
