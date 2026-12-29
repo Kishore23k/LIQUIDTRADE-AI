@@ -11,6 +11,7 @@ This is not a financing decision system.
 - Python 3.12
 - `pip`
 - A Telegram bot token only if running the Telegram adapter
+- Optional `GEMINI_API_KEY` for Gemini extraction
 
 ## Install and run
 

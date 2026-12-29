@@ -6,3 +6,5 @@ python-telegram-bot>=21,<23
 pytest>=8,<9
 pytesseract>=0.3,<1
 Pillow>=10,<12
+google-genai>=1.0,<2
+groq>=0.11,<1

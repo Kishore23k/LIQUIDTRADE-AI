@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 import logging
 from uuid import uuid4
 
+from liquidtrade.config import get_settings
+from liquidtrade.services.llm_provider import create_llm_provider
+
 from liquidtrade.agents import (
     BaseAgent,
     DocumentAuditor,
@@ -62,8 +65,23 @@ class WorkflowOrchestrator:
             )
         self.database = database
         self.storage = storage
+        settings = get_settings()
+
+        llm_provider = create_llm_provider(
+            llm_provider=settings.llm_provider,
+            gemini_api_key=settings.gemini_api_key,
+            gemini_model=settings.gemini_model,
+            groq_api_key=settings.groq_api_key,
+            groq_model=settings.groq_model,
+        )
+
+        logger.info("Active LLM provider: %s", llm_provider.name)
+
         self.document_intelligence = DocumentIntelligenceService(
-            database, ocr_adapter=ocr_adapter
+            database,
+            ocr_adapter=ocr_adapter,
+            llm_provider=llm_provider,
+            llm_timeout_seconds=settings.llm_timeout_seconds,
         )
         self.tool_registry = (
             tool_registry
@@ -316,14 +334,20 @@ class WorkflowOrchestrator:
                         )
                 results.append(result)
 
-            final_status = (
-                WorkflowStatus.PARTIAL_FAILURE
-                if any(
-                    result.status in {AgentStatus.FAILED, AgentStatus.TIMED_OUT}
-                    for result in results
-                )
-                else WorkflowStatus.COMPLETED
-            )
+            if any(
+                result.status in {AgentStatus.FAILED, AgentStatus.TIMED_OUT}
+                for result in results
+            ):
+                final_status = WorkflowStatus.PARTIAL_FAILURE
+
+            elif any(
+                result.status is AgentStatus.NOT_IMPLEMENTED
+                for result in results
+            ):
+                final_status = WorkflowStatus.PARTIALLY_COMPLETED
+
+            else:
+                final_status = WorkflowStatus.COMPLETED
             if not intake_flushed:
                 self.document_intelligence.discard_pending_extractions(
                     workflow.workflow_id

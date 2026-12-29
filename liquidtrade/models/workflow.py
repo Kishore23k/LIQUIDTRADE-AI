@@ -12,6 +12,7 @@ from liquidtrade.models.agent_result import AgentResult, AgentStatus
 class WorkflowStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
+    PARTIALLY_COMPLETED = "partially_completed"
     PARTIAL_FAILURE = "partial_failure"
     FAILED = "failed"
 

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, model_validator
 
 class ExtractionMethod(StrEnum):
     LABEL_PATTERN = "label_pattern"
+    AI = "ai"
     OCR = "ocr"
     MANUAL = "manual"
 

@@ -59,9 +59,7 @@ class IntakeAgent(BaseAgent):
                 "total_bytes": manifest.total_bytes,
             }
         ]
-        warnings = [
-            "LLM-based extraction is not implemented; only deterministic labeled fields are extracted."
-        ]
+        warnings: list[str] = []
         if "process_documents" not in self.allowed_tools:
             warnings.append(
                 "Document intelligence service is not configured; no document field extraction was performed."
