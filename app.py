@@ -51,8 +51,9 @@ st.set_page_config(
 st.title("LiquidTrade AI")
 st.caption("Trade-finance intelligence foundation · India ↔ UAE")
 st.info(
-    "This local foundation stores cases and original documents. Agent intelligence, "
-    "live shipment verification, and financing decisions are not implemented."
+    "This app stores cases and original documents. Gemini extraction is optional "
+    "and clearly labelled; auditing, live shipment verification, and financing "
+    "decisions remain placeholders."
 )
 
 try:

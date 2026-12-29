@@ -49,7 +49,11 @@ class UnderwritingAgent(BaseAgent):
                 evidence.evidence_id for evidence in extraction.evidence_fields
             )
             unresolved.extend(extraction.errors)
-            unresolved.extend(extraction.warnings)
+            unresolved.extend(
+                warning
+                for warning in extraction.warnings
+                if not warning.startswith("AI extraction unavailable:")
+            )
 
         auditor = prior_by_name.get("document_auditor")
         shipment = prior_by_name.get("shipment_guardian")

@@ -248,12 +248,15 @@ class MessageRouter:
                 errors.append(
                     "Intake reported processing errors; an administrator can inspect the case."
                 )
+        extraction_summary = self._document_response_summary(case.case_id)
+        message = (
+            f"Saved {len(saved_documents)} PDF document(s). "
+            f"Intake workflow status: {execution.status.value}. "
+            f"{extraction_summary}"
+        )
         return ChannelResponse(
             status=ChannelResponseStatus.DOCUMENT_PROCESSED,
-            message=(
-                f"Saved {len(saved_documents)} PDF document(s). Intake workflow "
-                f"status: {execution.status.value}."
-            ),
+            message=message,
             case_id=case.case_id,
             case_reference=case.case_reference,
             workflow_id=execution.workflow_id,
@@ -267,6 +270,45 @@ class MessageRouter:
             ],
             errors=errors,
         )
+
+    def _document_response_summary(self, case_id: str) -> str:
+        extractions = self.database.list_document_extractions(case_id)
+        if not extractions:
+            return "Extraction status: no structured result was available."
+        parts = []
+        for extraction in extractions[:5]:
+            document_type = extraction.document_type.value.replace("_", " ").title()
+            status = extraction.extraction_status.value.replace("_", " ")
+            key_fields: list[str] = []
+            structured = extraction.structured_document
+            if structured is not None:
+                for field_name in (
+                    "document_number",
+                    "document_date",
+                    "currency",
+                    "total_value",
+                    "grand_total",
+                    "package_count",
+                    "gross_weight",
+                    "vessel_name",
+                ):
+                    value = getattr(structured, field_name, None)
+                    if value is not None:
+                        key_fields.append(f"{field_name.replace('_', ' ')}={value}")
+            summary = f"{document_type}: {status}"
+            if key_fields:
+                summary += "; " + ", ".join(key_fields[:6])
+            review_fields = sorted(
+                {
+                    item.field_name
+                    for item in extraction.evidence_fields
+                    if item.verification_status.value == "needs_review"
+                }
+            )
+            if review_fields:
+                summary += "; review=" + ", ".join(review_fields[:5])
+            parts.append(summary)
+        return "Extraction: " + " | ".join(parts)
 
     def _acknowledge_text(self, identity: ChannelIdentity) -> ChannelResponse:
         case = self.database.get_active_channel_case(
